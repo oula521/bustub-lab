@@ -1,0 +1,38 @@
+===== bpm_test =====
+Running main() from gmock_main.cc
+[==========] Running 13 tests from 1 test suite.
+[----------] Global test environment set-up.
+[----------] 13 tests from BufferPoolManagerInstanceTest
+[ RUN      ] BufferPoolManagerInstanceTest.SampleTest
+[       OK ] BufferPoolManagerInstanceTest.SampleTest (39 ms)
+[ RUN      ] BufferPoolManagerInstanceTest.BinaryDataTest
+[       OK ] BufferPoolManagerInstanceTest.BinaryDataTest (23 ms)
+[ RUN      ] BufferPoolManagerInstanceTest.NewPage
+[       OK ] BufferPoolManagerInstanceTest.NewPage (21 ms)
+[ RUN      ] BufferPoolManagerInstanceTest.UnpinPage
+[       OK ] BufferPoolManagerInstanceTest.UnpinPage (29 ms)
+[ RUN      ] BufferPoolManagerInstanceTest.FetchPage
+[       OK ] BufferPoolManagerInstanceTest.FetchPage (70 ms)
+[ RUN      ] BufferPoolManagerInstanceTest.DeletePage
+[       OK ] BufferPoolManagerInstanceTest.DeletePage (71 ms)
+[ RUN      ] BufferPoolManagerInstanceTest.IsDirty
+[       OK ] BufferPoolManagerInstanceTest.IsDirty (20 ms)
+[ RUN      ] BufferPoolManagerInstanceTest.ConcurrencyTest
+[       OK ] BufferPoolManagerInstanceTest.ConcurrencyTest (924 ms)
+[ RUN      ] BufferPoolManagerInstanceTest.IntegratedTest
+[       OK ] BufferPoolManagerInstanceTest.IntegratedTest (60285 ms)
+[ RUN      ] BufferPoolManagerInstanceTest.HardTest_1
+[       OK ] BufferPoolManagerInstanceTest.HardTest_1 (51147 ms)
+[ RUN      ] BufferPoolManagerInstanceTest.HardTest_2
+[       OK ] BufferPoolManagerInstanceTest.HardTest_2 (21306 ms)
+[ RUN      ] BufferPoolManagerInstanceTest.HardTest_3
+[       OK ] BufferPoolManagerInstanceTest.HardTest_3 (24210 ms)
+[ RUN      ] BufferPoolManagerInstanceTest.HardTest_4
+[       OK ] BufferPoolManagerInstanceTest.HardTest_4 (38783 ms)
+[----------] 13 tests from BufferPoolManagerInstanceTest (196935 ms total)
+
+[----------] Global test environment tear-down
+[==========] 13 tests from 1 test suite ran. (196935 ms total)
+[  PASSED  ] 13 tests.
+
+EXIT:0

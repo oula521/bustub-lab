@@ -1,0 +1,20 @@
+===== lruk_test =====
+Running main() from gmock_main.cc
+[==========] Running 4 tests from 1 test suite.
+[----------] Global test environment set-up.
+[----------] 4 tests from LRUKReplacerTest
+[ RUN      ] LRUKReplacerTest.SampleTest
+[       OK ] LRUKReplacerTest.SampleTest (2 ms)
+[ RUN      ] LRUKReplacerTest.Evict
+[       OK ] LRUKReplacerTest.Evict (130 ms)
+[ RUN      ] LRUKReplacerTest.Size
+[       OK ] LRUKReplacerTest.Size (1 ms)
+[ RUN      ] LRUKReplacerTest.ConcurrencyTest
+[       OK ] LRUKReplacerTest.ConcurrencyTest (86 ms)
+[----------] 4 tests from LRUKReplacerTest (221 ms total)
+
+[----------] Global test environment tear-down
+[==========] 4 tests from 1 test suite ran. (222 ms total)
+[  PASSED  ] 4 tests.
+
+EXIT:0
