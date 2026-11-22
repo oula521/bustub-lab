@@ -1,36 +1,32 @@
-# bustub-lab（数据库实验 · Project 1）
+# bustub-lab · Project 1
 
-我们组的 BusTub Project 1 代码仓库。
+小组 BusTub Project 1 仓库（可扩展哈希表 / LRU-K / Buffer Pool Manager）。
 
-老师如果打开这个链接，可以直接看：
-1. 我们改了哪些文件  
-2. 本地测试有没有过（下面有截图）
+## 代码位置
 
-## 我们实现的三个部分
-
-| 模块 | 对应文件 |
-|------|----------|
+| 模块 | 文件 |
+|------|------|
 | 可扩展哈希表 | `src/include/container/hash/extendible_hash_table.h`<br>`src/container/hash/extendible_hash_table.cpp` |
-| LRU-K 替换器 | `src/include/buffer/lru_k_replacer.h`<br>`src/buffer/lru_k_replacer.cpp` |
+| LRU-K | `src/include/buffer/lru_k_replacer.h`<br>`src/buffer/lru_k_replacer.cpp` |
 | Buffer Pool Manager | `src/include/buffer/buffer_pool_manager_instance.h`<br>`src/buffer/buffer_pool_manager_instance.cpp` |
 
-更多测试日志和原图在：[`docs/p1_evidence`](docs/p1_evidence/)
+测试日志与截图：[`docs/p1_evidence`](docs/p1_evidence/)
 
-## 本地测试截图
+## 测试结果
 
-### 1）可扩展哈希表：12/12 通过
+### 可扩展哈希表 12/12
 
 ![hash_test](docs/p1_evidence/hash_test.png)
 
-### 2）LRU-K：4/4 通过
+### LRU-K 4/4
 
 ![lruk_test](docs/p1_evidence/lruk_test.png)
 
-### 3）Buffer Pool Manager：13/13 通过
+### Buffer Pool Manager 13/13
 
 ![bpm_test](docs/p1_evidence/bpm_test.png)
 
-## 怎么自己再跑一遍
+## 本地再跑一遍
 
 ```bash
 cd build
