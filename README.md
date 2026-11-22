@@ -1,35 +1,36 @@
-# BusTub Lab · Project 1（Buffer Pool Manager）
+# bustub-lab（数据库实验 · Project 1）
 
-课程实验仓库。给老师查看请打开本页即可看到 **代码入口** 与 **测试截图**。
+我们组的 BusTub Project 1 代码仓库。
 
-- 仓库：https://github.com/oula521/bustub-lab
-- 状态：三项实现已合入 `main`；本地 `p1_test`（format / lint / tidy + 三测）已通过
+老师如果打开这个链接，可以直接看：
+1. 我们改了哪些文件  
+2. 本地测试有没有过（下面有截图）
 
-## 代码位置（Project 1）
+## 我们实现的三个部分
 
-| 模块 | 文件 |
-|------|------|
-| 可扩展哈希表 | `src/include/container/hash/extendible_hash_table.h` · `src/container/hash/extendible_hash_table.cpp` |
-| LRU-K | `src/include/buffer/lru_k_replacer.h` · `src/buffer/lru_k_replacer.cpp` |
-| Buffer Pool Manager | `src/include/buffer/buffer_pool_manager_instance.h` · `src/buffer/buffer_pool_manager_instance.cpp` |
+| 模块 | 对应文件 |
+|------|----------|
+| 可扩展哈希表 | `src/include/container/hash/extendible_hash_table.h`<br>`src/container/hash/extendible_hash_table.cpp` |
+| LRU-K 替换器 | `src/include/buffer/lru_k_replacer.h`<br>`src/buffer/lru_k_replacer.cpp` |
+| Buffer Pool Manager | `src/include/buffer/buffer_pool_manager_instance.h`<br>`src/buffer/buffer_pool_manager_instance.cpp` |
 
-完整测试证据目录：[docs/p1_evidence](docs/p1_evidence/README.md)
+更多测试日志和原图在：[`docs/p1_evidence`](docs/p1_evidence/)
 
-## 测试截图
+## 本地测试截图
 
-### Extendible Hash Table — PASSED 12/12
+### 1）可扩展哈希表：12/12 通过
 
 ![hash_test](docs/p1_evidence/hash_test.png)
 
-### LRU-K Replacer — PASSED 4/4
+### 2）LRU-K：4/4 通过
 
 ![lruk_test](docs/p1_evidence/lruk_test.png)
 
-### Buffer Pool Manager Instance — PASSED 13/13
+### 3）Buffer Pool Manager：13/13 通过
 
 ![bpm_test](docs/p1_evidence/bpm_test.png)
 
-## 本地复现
+## 怎么自己再跑一遍
 
 ```bash
 cd build
