@@ -29,7 +29,7 @@ namespace bustub {
  *
  * Internal page format (keys are stored in increasing order):
  *  --------------------------------------------------------------------------
- * | HEADER | KEY(1)+PAGE_ID(1) | KEY(2)+PAGE_ID(2) | ... | KEY(n)+PAGE_ID(n) |
+ * | HEADER | unused+PAGE_ID(0) | KEY(1)+PAGE_ID(1) | ... | KEY(n)+PAGE_ID(n) |
  *  --------------------------------------------------------------------------
  */
 INDEX_TEMPLATE_ARGUMENTS
@@ -38,9 +38,15 @@ class BPlusTreeInternalPage : public BPlusTreePage {
   // must call initialize method after "create" a new node
   void Init(page_id_t page_id, page_id_t parent_id = INVALID_PAGE_ID, int max_size = INTERNAL_PAGE_SIZE);
 
+  // Size counts child slots. Slot 0 has a valid child but no separator.
   auto KeyAt(int index) const -> KeyType;
   void SetKeyAt(int index, const KeyType &key);
   auto ValueAt(int index) const -> ValueType;
+  // SetSize must include the slot before writing its key or child id.
+  void SetValueAt(int index, const ValueType &value);
+
+  // Return the child covering key in a nonempty internal page.
+  auto Lookup(const KeyType &key, const KeyComparator &comparator) const -> ValueType;
 
  private:
   // Flexible array member for page data.
