@@ -75,7 +75,21 @@ class BPlusTree {
   void RemoveFromFile(const std::string &file_name, Transaction *transaction = nullptr);
 
  private:
+  // Return the page id of the leaf page that should hold key, or INVALID_PAGE_ID when the tree is empty.
+  // The returned page is not pinned: the caller fetches and unpins it.
+  auto FindLeafPage(const KeyType &key) -> page_id_t;
+
   void UpdateRootPageId(int insert_record = 0);
+
+  auto FetchTreePage(page_id_t page_id) -> BPlusTreePage *;
+  auto FindChildSlot(const InternalPage *parent, page_id_t child_id) -> int;
+  void RemoveChild(InternalPage *page, int slot);
+  auto RemoveAndRebalance(page_id_t node_id, const KeyType *key) -> bool;
+  void RedistributeInternal(InternalPage *node, InternalPage *sibling, InternalPage *parent, int separator,
+                            bool from_right);
+  void MergeInternal(InternalPage *left, const InternalPage *right, const KeyType &separator);
+  void ReparentChildren(const std::vector<page_id_t> &children, page_id_t parent_id);
+  void AdjustRoot();
 
   /* Debug Routines for FREE!! */
   void ToGraph(BPlusTreePage *page, BufferPoolManager *bpm, std::ofstream &out) const;

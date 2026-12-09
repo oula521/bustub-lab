@@ -1,7 +1,11 @@
+#include <fstream>
+#include <functional>
 #include <string>
+#include <vector>
 
 #include "common/exception.h"
 #include "common/logger.h"
+#include "common/macros.h"
 #include "common/rid.h"
 #include "storage/index/b_plus_tree.h"
 #include "storage/page/header_page.h"
@@ -15,13 +19,54 @@ BPLUSTREE_TYPE::BPlusTree(std::string name, BufferPoolManager *buffer_pool_manag
       buffer_pool_manager_(buffer_pool_manager),
       comparator_(comparator),
       leaf_max_size_(leaf_max_size),
-      internal_max_size_(internal_max_size) {}
+      internal_max_size_(internal_max_size) {
+  // Restore the root page id recorded by a previous run. A tree that has never been
+  // persisted keeps INVALID_PAGE_ID; the caller is expected to have created the header page.
+  auto *header_frame = buffer_pool_manager_->FetchPage(HEADER_PAGE_ID);
+  if (header_frame == nullptr) {
+    return;
+  }
+  auto *header_page = reinterpret_cast<HeaderPage *>(header_frame);
+  page_id_t stored_root_id = INVALID_PAGE_ID;
+  if (header_page->GetRootId(index_name_, &stored_root_id)) {
+    root_page_id_ = stored_root_id;
+  }
+  buffer_pool_manager_->UnpinPage(HEADER_PAGE_ID, false);
+}
 
 /*
  * Helper function to decide whether current b+tree is empty
  */
 INDEX_TEMPLATE_ARGUMENTS
-auto BPLUSTREE_TYPE::IsEmpty() const -> bool { return true; }
+auto BPLUSTREE_TYPE::IsEmpty() const -> bool { return root_page_id_ == INVALID_PAGE_ID; }
+
+/*
+ * Descend from the root to the leaf page that should hold key. Internal pages on the
+ * path follow the agreed rule: slot 0 has no valid separator, and a key equal to a
+ * separator KeyAt(i) descends into the right subtree ValueAt(i).
+ * Returns INVALID_PAGE_ID for an empty tree; the returned leaf page is NOT pinned, so
+ * the caller has to fetch and unpin it itself.
+ */
+INDEX_TEMPLATE_ARGUMENTS
+auto BPLUSTREE_TYPE::FindLeafPage(const KeyType &key) -> page_id_t {
+  page_id_t current_id = root_page_id_;
+  while (current_id != INVALID_PAGE_ID) {
+    auto *frame = buffer_pool_manager_->FetchPage(current_id);
+    if (frame == nullptr) {
+      return INVALID_PAGE_ID;
+    }
+    auto *base = reinterpret_cast<BPlusTreePage *>(frame->GetData());
+    if (base->IsLeafPage()) {
+      buffer_pool_manager_->UnpinPage(current_id, false);
+      return current_id;
+    }
+    page_id_t next_id = reinterpret_cast<InternalPage *>(base)->Lookup(key, comparator_);
+    buffer_pool_manager_->UnpinPage(current_id, false);
+    current_id = next_id;
+  }
+  return INVALID_PAGE_ID;
+}
+
 /*****************************************************************************
  * SEARCH
  *****************************************************************************/
@@ -32,7 +77,26 @@ auto BPLUSTREE_TYPE::IsEmpty() const -> bool { return true; }
  */
 INDEX_TEMPLATE_ARGUMENTS
 auto BPLUSTREE_TYPE::GetValue(const KeyType &key, std::vector<ValueType> *result, Transaction *transaction) -> bool {
-  return false;
+  (void)transaction;
+  if (result == nullptr) {
+    return false;
+  }
+  page_id_t leaf_id = FindLeafPage(key);
+  if (leaf_id == INVALID_PAGE_ID) {
+    return false;  // Empty tree.
+  }
+  auto *leaf_frame = buffer_pool_manager_->FetchPage(leaf_id);
+  if (leaf_frame == nullptr) {
+    return false;
+  }
+  auto *leaf = reinterpret_cast<LeafPage *>(leaf_frame->GetData());
+  ValueType value;
+  bool found = leaf->Lookup(key, value, comparator_);
+  if (found) {
+    result->push_back(value);
+  }
+  buffer_pool_manager_->UnpinPage(leaf_id, false);
+  return found;
 }
 
 /*****************************************************************************
@@ -47,21 +111,458 @@ auto BPLUSTREE_TYPE::GetValue(const KeyType &key, std::vector<ValueType> *result
  */
 INDEX_TEMPLATE_ARGUMENTS
 auto BPLUSTREE_TYPE::Insert(const KeyType &key, const ValueType &value, Transaction *transaction) -> bool {
-  return false;
+  (void)transaction;
+  if (IsEmpty()) {
+    page_id_t root_id = INVALID_PAGE_ID;
+    auto *root_frame = buffer_pool_manager_->NewPage(&root_id);
+    if (root_frame == nullptr) {
+      return false;
+    }
+    auto *root = reinterpret_cast<LeafPage *>(root_frame->GetData());
+    page_id_t parent_id = INVALID_PAGE_ID;
+    root->Init(root_id, parent_id, leaf_max_size_);
+    root->Insert(key, value, comparator_);
+    root_page_id_ = root_id;
+    buffer_pool_manager_->UnpinPage(root_id, true);
+    UpdateRootPageId(1);
+    return true;
+  }
+
+  page_id_t leaf_id = FindLeafPage(key);
+  BUSTUB_ASSERT(leaf_id != INVALID_PAGE_ID, "a non-empty tree must have a leaf for every key");
+  if (leaf_id == INVALID_PAGE_ID) {
+    return false;
+  }
+
+  auto *leaf_frame = buffer_pool_manager_->FetchPage(leaf_id);
+  if (leaf_frame == nullptr) {
+    return false;
+  }
+  auto *leaf = reinterpret_cast<LeafPage *>(leaf_frame->GetData());
+  int size_before = leaf->GetSize();
+  int size_after = leaf->Insert(key, value, comparator_);
+  if (size_after == size_before) {
+    // The leaf page rejects duplicate keys without changing its size.
+    buffer_pool_manager_->UnpinPage(leaf_id, false);
+    return false;
+  }
+  if (size_after < leaf->GetMaxSize()) {
+    buffer_pool_manager_->UnpinPage(leaf_id, true);
+    return true;
+  }
+
+  // The leaf overflowed: move its upper half into a new right sibling.
+  page_id_t right_id = INVALID_PAGE_ID;
+  auto *right_frame = buffer_pool_manager_->NewPage(&right_id);
+  if (right_frame == nullptr) {
+    // Roll the insertion back, so a failed allocation leaves the tree unchanged.
+    leaf->RemoveAndDeleteRecord(key, comparator_);
+    buffer_pool_manager_->UnpinPage(leaf_id, true);
+    return false;
+  }
+  auto *right_leaf = reinterpret_cast<LeafPage *>(right_frame->GetData());
+  right_leaf->Init(right_id, leaf->GetParentPageId(), leaf_max_size_);
+  leaf->MoveHalfTo(right_leaf);  // Also relinks the leaf list.
+  KeyType middle_key = right_leaf->KeyAt(0);
+  buffer_pool_manager_->UnpinPage(leaf_id, true);
+  buffer_pool_manager_->UnpinPage(right_id, true);
+
+  // Add the separator and the new child to the parent, splitting upwards while needed.
+  std::function<void(page_id_t, const KeyType &, page_id_t)> insert_into_parent;
+  insert_into_parent = [&](page_id_t left_id, const KeyType &separator, page_id_t right_sibling_id) {
+    auto *left_frame = buffer_pool_manager_->FetchPage(left_id);
+    BUSTUB_ASSERT(left_frame != nullptr, "buffer pool cannot fetch the split page");
+    if (left_frame == nullptr) {
+      return;
+    }
+    page_id_t parent_id = reinterpret_cast<BPlusTreePage *>(left_frame->GetData())->GetParentPageId();
+    buffer_pool_manager_->UnpinPage(left_id, false);
+
+    if (parent_id == INVALID_PAGE_ID) {
+      // left_id was the root, so the tree grows by one level.
+      page_id_t new_root_id = INVALID_PAGE_ID;
+      auto *new_root_frame = buffer_pool_manager_->NewPage(&new_root_id);
+      BUSTUB_ASSERT(new_root_frame != nullptr, "buffer pool cannot allocate a new root page");
+      if (new_root_frame == nullptr) {
+        return;
+      }
+      auto *new_root = reinterpret_cast<InternalPage *>(new_root_frame->GetData());
+      new_root->Init(new_root_id, parent_id, internal_max_size_);
+      new_root->SetSize(2);
+      new_root->SetKeyAt(0, KeyType{});  // Slot 0 has no separator.
+      new_root->SetValueAt(0, left_id);
+      new_root->SetKeyAt(1, separator);
+      new_root->SetValueAt(1, right_sibling_id);
+      for (page_id_t child_id : {left_id, right_sibling_id}) {
+        auto *child_frame = buffer_pool_manager_->FetchPage(child_id);
+        BUSTUB_ASSERT(child_frame != nullptr, "buffer pool cannot fetch a child of the new root");
+        if (child_frame != nullptr) {
+          reinterpret_cast<BPlusTreePage *>(child_frame->GetData())->SetParentPageId(new_root_id);
+          buffer_pool_manager_->UnpinPage(child_id, true);
+        }
+      }
+      root_page_id_ = new_root_id;
+      buffer_pool_manager_->UnpinPage(new_root_id, true);
+      UpdateRootPageId(0);
+      return;
+    }
+
+    auto *parent_frame = buffer_pool_manager_->FetchPage(parent_id);
+    BUSTUB_ASSERT(parent_frame != nullptr, "buffer pool cannot fetch the parent page");
+    if (parent_frame == nullptr) {
+      return;
+    }
+    auto *parent = reinterpret_cast<InternalPage *>(parent_frame->GetData());
+    int parent_size = parent->GetSize();
+    int left_slot = -1;
+    for (int i = 0; i < parent_size; ++i) {
+      if (parent->ValueAt(i) == left_id) {
+        left_slot = i;
+        break;
+      }
+    }
+    BUSTUB_ASSERT(left_slot >= 0, "the parent page does not reference the split child");
+    BUSTUB_ASSERT(parent_size < parent->GetMaxSize(), "the parent page is full before the separator is added");
+    if (left_slot < 0 || parent_size >= parent->GetMaxSize()) {
+      buffer_pool_manager_->UnpinPage(parent_id, false);
+      return;
+    }
+
+    // Shift the slots right of the left child one position to the right.
+    parent->SetSize(parent_size + 1);
+    for (int i = parent_size; i > left_slot + 1; --i) {
+      parent->SetKeyAt(i, parent->KeyAt(i - 1));
+      parent->SetValueAt(i, parent->ValueAt(i - 1));
+    }
+    parent->SetKeyAt(left_slot + 1, separator);
+    parent->SetValueAt(left_slot + 1, right_sibling_id);
+
+    auto *sibling_frame = buffer_pool_manager_->FetchPage(right_sibling_id);
+    BUSTUB_ASSERT(sibling_frame != nullptr, "buffer pool cannot fetch the new sibling");
+    if (sibling_frame != nullptr) {
+      reinterpret_cast<BPlusTreePage *>(sibling_frame->GetData())->SetParentPageId(parent_id);
+      buffer_pool_manager_->UnpinPage(right_sibling_id, true);
+    }
+    if (parent->GetSize() < parent->GetMaxSize()) {
+      buffer_pool_manager_->UnpinPage(parent_id, true);
+      return;
+    }
+
+    // The parent overflowed as well: split it and promote its middle separator.
+    page_id_t new_internal_id = INVALID_PAGE_ID;
+    auto *new_internal_frame = buffer_pool_manager_->NewPage(&new_internal_id);
+    BUSTUB_ASSERT(new_internal_frame != nullptr, "buffer pool cannot allocate a new internal page");
+    if (new_internal_frame == nullptr) {
+      buffer_pool_manager_->UnpinPage(parent_id, true);
+      return;
+    }
+    auto *new_internal = reinterpret_cast<InternalPage *>(new_internal_frame->GetData());
+    new_internal->Init(new_internal_id, parent->GetParentPageId(), internal_max_size_);
+    int total = parent->GetSize();
+    int middle = total / 2;
+    KeyType promoted = parent->KeyAt(middle);
+    int moved = total - middle;
+    new_internal->SetSize(moved);
+    new_internal->SetKeyAt(0, KeyType{});  // Slot 0 takes its bound from the promoted key.
+    for (int i = 0; i < moved; ++i) {
+      new_internal->SetValueAt(i, parent->ValueAt(middle + i));
+      if (i > 0) {
+        new_internal->SetKeyAt(i, parent->KeyAt(middle + i));
+      }
+    }
+    parent->SetSize(middle);
+
+    for (int i = 0; i < moved; ++i) {
+      page_id_t child_id = new_internal->ValueAt(i);
+      auto *child_frame = buffer_pool_manager_->FetchPage(child_id);
+      BUSTUB_ASSERT(child_frame != nullptr, "buffer pool cannot fetch a moved child page");
+      if (child_frame != nullptr) {
+        reinterpret_cast<BPlusTreePage *>(child_frame->GetData())->SetParentPageId(new_internal_id);
+        buffer_pool_manager_->UnpinPage(child_id, true);
+      }
+    }
+    buffer_pool_manager_->UnpinPage(parent_id, true);
+    buffer_pool_manager_->UnpinPage(new_internal_id, true);
+    insert_into_parent(parent_id, promoted, new_internal_id);
+  };
+
+  insert_into_parent(leaf_id, middle_key, right_id);
+  return true;
 }
 
 /*****************************************************************************
  * REMOVE
  *****************************************************************************/
-/*
- * Delete key & value pair associated with input key
- * If current tree is empty, return immediately.
- * If not, User needs to first find the right leaf page as deletion target, then
- * delete entry from leaf page. Remember to deal with redistribute or merge if
- * necessary.
- */
+// Close a gap in an internal page, keeping the first slot's key invalid.
 INDEX_TEMPLATE_ARGUMENTS
-void BPLUSTREE_TYPE::Remove(const KeyType &key, Transaction *transaction) {}
+void BPLUSTREE_TYPE::RemoveChild(InternalPage *page, int slot) {
+  for (int i = slot; i + 1 < page->GetSize(); ++i) {
+    page->SetValueAt(i, page->ValueAt(i + 1));
+    page->SetKeyAt(i, i == 0 ? KeyType{} : page->KeyAt(i + 1));
+  }
+  page->IncreaseSize(-1);
+}
+
+INDEX_TEMPLATE_ARGUMENTS
+auto BPLUSTREE_TYPE::FetchTreePage(page_id_t page_id) -> BPlusTreePage * {
+  auto *frame = buffer_pool_manager_->FetchPage(page_id);
+  return frame == nullptr ? nullptr : reinterpret_cast<BPlusTreePage *>(frame->GetData());
+}
+
+INDEX_TEMPLATE_ARGUMENTS
+auto BPLUSTREE_TYPE::FindChildSlot(const InternalPage *parent, page_id_t child_id) -> int {
+  for (int i = 0; i < parent->GetSize(); ++i) {
+    if (parent->ValueAt(i) == child_id) {
+      return i;
+    }
+  }
+  BUSTUB_ASSERT(false, "B+ tree parent does not reference its child");
+  return -1;
+}
+
+INDEX_TEMPLATE_ARGUMENTS
+void BPLUSTREE_TYPE::RedistributeInternal(InternalPage *node, InternalPage *sibling, InternalPage *parent,
+                                          int separator, bool from_right) {
+  int size = node->GetSize();
+  node->IncreaseSize(1);
+  if (from_right) {
+    node->SetValueAt(size, sibling->ValueAt(0));
+    node->SetKeyAt(size, parent->KeyAt(separator));
+    parent->SetKeyAt(separator, sibling->KeyAt(1));
+    RemoveChild(sibling, 0);
+    return;
+  }
+
+  int last = sibling->GetSize() - 1;
+  for (int i = size; i > 0; --i) {
+    node->SetValueAt(i, node->ValueAt(i - 1));
+    node->SetKeyAt(i, i == 1 ? parent->KeyAt(separator) : node->KeyAt(i - 1));
+  }
+  node->SetValueAt(0, sibling->ValueAt(last));
+  node->SetKeyAt(0, KeyType{});
+  parent->SetKeyAt(separator, sibling->KeyAt(last));
+  sibling->IncreaseSize(-1);
+}
+
+INDEX_TEMPLATE_ARGUMENTS
+void BPLUSTREE_TYPE::MergeInternal(InternalPage *left, const InternalPage *right, const KeyType &separator) {
+  int offset = left->GetSize();
+  left->IncreaseSize(right->GetSize());
+  for (int i = 0; i < right->GetSize(); ++i) {
+    left->SetValueAt(offset + i, right->ValueAt(i));
+    left->SetKeyAt(offset + i, i > 0 ? right->KeyAt(i) : separator);
+  }
+}
+
+// The caller releases the rebalanced pages before fetching their moved children.
+INDEX_TEMPLATE_ARGUMENTS
+void BPLUSTREE_TYPE::ReparentChildren(const std::vector<page_id_t> &children, page_id_t parent_id) {
+  for (page_id_t child_id : children) {
+    auto *child = FetchTreePage(child_id);
+    if (child == nullptr) {
+      throw Exception("Cannot fetch a moved B+ tree child");
+    }
+    child->SetParentPageId(parent_id);
+    buffer_pool_manager_->UnpinPage(child_id, true);
+  }
+}
+
+INDEX_TEMPLATE_ARGUMENTS
+void BPLUSTREE_TYPE::Remove(const KeyType &key, Transaction *transaction) {
+  (void)transaction;
+  page_id_t leaf_id = FindLeafPage(key);
+  if (leaf_id != INVALID_PAGE_ID) {
+    RemoveAndRebalance(leaf_id, &key);
+  }
+}
+
+INDEX_TEMPLATE_ARGUMENTS
+auto BPLUSTREE_TYPE::RemoveAndRebalance(page_id_t node_id, const KeyType *key) -> bool {
+  bool expand_unary = key == nullptr;
+  auto *node = FetchTreePage(node_id);
+  if (node == nullptr) {
+    return false;
+  }
+  auto *leaf = key == nullptr ? nullptr : static_cast<LeafPage *>(node);
+  ValueType value;
+  if (leaf != nullptr && !leaf->Lookup(*key, value, comparator_)) {
+    buffer_pool_manager_->UnpinPage(node_id, false);
+    return false;
+  }
+
+  // Delay removing the record until the first repair has its pages pinned.
+  // Each merge then frees a frame before the next level needs one.
+  while (true) {
+    int remaining = node->GetSize() - (leaf != nullptr ? 1 : 0);
+    if (node->IsRootPage() || (!expand_unary && remaining >= node->GetMinSize())) {
+      if (leaf != nullptr) {
+        leaf->RemoveAndDeleteRecord(*key, comparator_);
+      }
+      bool adjust_root = node->IsRootPage() && remaining <= (node->IsLeafPage() ? 0 : 1);
+      buffer_pool_manager_->UnpinPage(node_id, leaf != nullptr);
+      if (adjust_root) {
+        AdjustRoot();
+      }
+      return true;
+    }
+
+    page_id_t parent_id = node->GetParentPageId();
+    auto *parent = static_cast<InternalPage *>(FetchTreePage(parent_id));
+    if (parent == nullptr) {
+      buffer_pool_manager_->UnpinPage(node_id, false);
+      return false;
+    }
+
+    if (parent->GetSize() == 1) {
+      // A small internal page can legally have one child. Expand it first
+      // so the node can borrow or merge without dropping a nonempty subtree.
+      buffer_pool_manager_->UnpinPage(parent_id, false);
+      buffer_pool_manager_->UnpinPage(node_id, false);
+      if (!RemoveAndRebalance(parent_id, nullptr)) {
+        return false;
+      }
+      node = FetchTreePage(node_id);
+      if (node == nullptr) {
+        return false;
+      }
+      if (leaf != nullptr) {
+        leaf = static_cast<LeafPage *>(node);
+      }
+      continue;
+    }
+
+    int slot = FindChildSlot(parent, node_id);
+    int sibling_slot = -1;
+    BPlusTreePage *sibling = nullptr;
+    bool borrow = false;
+    for (int candidate : {slot + 1, slot - 1}) {
+      if (candidate < 0 || candidate >= parent->GetSize()) {
+        continue;
+      }
+      auto *page = FetchTreePage(parent->ValueAt(candidate));
+      if (page == nullptr) {
+        buffer_pool_manager_->UnpinPage(parent_id, false);
+        buffer_pool_manager_->UnpinPage(node_id, false);
+        return false;
+      }
+      borrow = page->GetSize() > page->GetMinSize();
+      if (borrow || sibling_slot < 0) {
+        sibling_slot = candidate;
+      }
+      if (borrow) {
+        sibling = page;
+        break;
+      }
+      buffer_pool_manager_->UnpinPage(page->GetPageId(), false);
+    }
+
+    if (sibling_slot >= 0 && sibling == nullptr) {
+      sibling = FetchTreePage(parent->ValueAt(sibling_slot));
+      if (sibling == nullptr) {
+        buffer_pool_manager_->UnpinPage(parent_id, false);
+        buffer_pool_manager_->UnpinPage(node_id, false);
+        return false;
+      }
+    }
+
+    if (leaf != nullptr) {
+      leaf->RemoveAndDeleteRecord(*key, comparator_);
+    }
+    bool sibling_on_right = sibling_slot > slot;
+    int separator = sibling_on_right ? sibling_slot : slot;
+    page_id_t sibling_id = sibling->GetPageId();
+    page_id_t survivor_id = node_id;
+    page_id_t removed_id = INVALID_PAGE_ID;
+    std::vector<page_id_t> moved_children;
+
+    if (borrow) {
+      if (leaf != nullptr) {
+        auto *donor = static_cast<LeafPage *>(sibling);
+        if (sibling_on_right) {
+          donor->MoveFirstToEndOf(leaf);
+          parent->SetKeyAt(separator, donor->KeyAt(0));
+        } else {
+          donor->MoveLastToFrontOf(leaf);
+          parent->SetKeyAt(separator, leaf->KeyAt(0));
+        }
+      } else {
+        auto *recipient = static_cast<InternalPage *>(node);
+        auto *donor = static_cast<InternalPage *>(sibling);
+        moved_children.push_back(donor->ValueAt(sibling_on_right ? 0 : donor->GetSize() - 1));
+        RedistributeInternal(recipient, donor, parent, separator, sibling_on_right);
+      }
+    } else {
+      auto *left = sibling_on_right ? node : sibling;
+      auto *right = sibling_on_right ? sibling : node;
+      survivor_id = left->GetPageId();
+      removed_id = right->GetPageId();
+      if (leaf != nullptr) {
+        static_cast<LeafPage *>(right)->MoveAllTo(static_cast<LeafPage *>(left));
+      } else {
+        auto *source = static_cast<InternalPage *>(right);
+        moved_children.reserve(source->GetSize());
+        for (int i = 0; i < source->GetSize(); ++i) {
+          moved_children.push_back(source->ValueAt(i));
+        }
+        MergeInternal(static_cast<InternalPage *>(left), source, parent->KeyAt(separator));
+      }
+      RemoveChild(parent, separator);
+    }
+
+    buffer_pool_manager_->UnpinPage(node_id, borrow || node_id == survivor_id || leaf != nullptr);
+    buffer_pool_manager_->UnpinPage(sibling_id, borrow || sibling_id == survivor_id || leaf != nullptr);
+    buffer_pool_manager_->UnpinPage(parent_id, true);
+    if (!borrow) {
+      buffer_pool_manager_->DeletePage(removed_id);
+    }
+    ReparentChildren(moved_children, survivor_id);
+    if (borrow) {
+      return true;
+    }
+
+    leaf = nullptr;
+    expand_unary = false;
+    node_id = parent_id;
+    node = FetchTreePage(node_id);
+    if (node == nullptr) {
+      return false;
+    }
+  }
+}
+
+INDEX_TEMPLATE_ARGUMENTS
+void BPLUSTREE_TYPE::AdjustRoot() {
+  while (auto *root = FetchTreePage(root_page_id_)) {
+    page_id_t old_root_id = root_page_id_;
+    int size = root->GetSize();
+    bool is_leaf = root->IsLeafPage();
+    page_id_t child_id = !is_leaf && size == 1 ? static_cast<InternalPage *>(root)->ValueAt(0) : INVALID_PAGE_ID;
+    buffer_pool_manager_->UnpinPage(old_root_id, false);
+    if (size > (is_leaf ? 0 : 1)) {
+      return;
+    }
+    if (child_id != INVALID_PAGE_ID) {
+      ReparentChildren({child_id}, INVALID_PAGE_ID);
+    }
+    root_page_id_ = child_id;
+    UpdateRootPageId(0);
+    if (IsEmpty()) {
+      // Insert creates a header record when starting an empty tree. Remove the
+      // invalid record so the next first insertion can persist its new root.
+      auto *frame = buffer_pool_manager_->FetchPage(HEADER_PAGE_ID);
+      if (frame != nullptr) {
+        auto *header = reinterpret_cast<HeaderPage *>(frame->GetData());
+        page_id_t stored_root;
+        bool dirty = header->GetRootId(index_name_, &stored_root) && header->DeleteRecord(index_name_);
+        buffer_pool_manager_->UnpinPage(HEADER_PAGE_ID, dirty);
+      }
+    }
+    buffer_pool_manager_->DeletePage(old_root_id);
+    if (IsEmpty()) {
+      return;
+    }
+  }
+}
 
 /*****************************************************************************
  * INDEX ITERATOR
@@ -94,7 +595,7 @@ auto BPLUSTREE_TYPE::End() -> INDEXITERATOR_TYPE { return INDEXITERATOR_TYPE(); 
  * @return Page id of the root of this tree
  */
 INDEX_TEMPLATE_ARGUMENTS
-auto BPLUSTREE_TYPE::GetRootPageId() -> page_id_t { return 0; }
+auto BPLUSTREE_TYPE::GetRootPageId() -> page_id_t { return root_page_id_; }
 
 /*****************************************************************************
  * UTILITIES AND DEBUG
@@ -109,7 +610,11 @@ auto BPLUSTREE_TYPE::GetRootPageId() -> page_id_t { return 0; }
  */
 INDEX_TEMPLATE_ARGUMENTS
 void BPLUSTREE_TYPE::UpdateRootPageId(int insert_record) {
-  auto *header_page = static_cast<HeaderPage *>(buffer_pool_manager_->FetchPage(HEADER_PAGE_ID));
+  auto *header_frame = buffer_pool_manager_->FetchPage(HEADER_PAGE_ID);
+  if (header_frame == nullptr) {
+    return;
+  }
+  auto *header_page = reinterpret_cast<HeaderPage *>(header_frame);
   if (insert_record != 0) {
     // create a new record<index_name + root_page_id> in header_page
     header_page->InsertRecord(index_name_, root_page_id_);
