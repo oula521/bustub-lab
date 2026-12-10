@@ -10,6 +10,7 @@
 //===----------------------------------------------------------------------===//
 #pragma once
 
+#include <mutex>  // NOLINT
 #include <queue>
 #include <string>
 #include <vector>
@@ -105,6 +106,9 @@ class BPlusTree {
   KeyComparator comparator_;
   int leaf_max_size_;
   int internal_max_size_;
+  // Serialises root creation and root id publication: while the tree has no root there
+  // is no page to latch, and two inserts must not install two different roots.
+  std::mutex root_latch_;
 };
 
 }  // namespace bustub
