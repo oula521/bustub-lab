@@ -78,6 +78,8 @@ class BPlusTree {
   // Return the page id of the leaf page that should hold key, or INVALID_PAGE_ID when the tree is empty.
   // The returned page is not pinned: the caller fetches and unpins it.
   auto FindLeafPage(const KeyType &key) -> page_id_t;
+  auto FindLeafPage(const KeyType &key, Transaction *txn, bool is_read) -> Page *;
+  auto FindLeftmostLeafPage(Transaction *txn, bool is_read) -> Page *;
 
   void UpdateRootPageId(int insert_record = 0);
 
