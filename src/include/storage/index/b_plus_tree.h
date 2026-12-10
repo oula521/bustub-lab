@@ -80,6 +80,14 @@ class BPlusTree {
   auto FindLeafPage(const KeyType &key) -> page_id_t;
   auto FindLeafPage(const KeyType &key, Transaction *txn, bool is_read) -> Page *;
   auto FindLeftmostLeafPage(Transaction *txn, bool is_read) -> Page *;
+  // 1. 判断节点是否安全（插入/删除后不会引发分裂/合并）
+  auto IsSafe(BPlusTreePage *node) -> bool;
+  
+  // 2. 遇到安全节点时，释放所有祖先节点的锁
+  void UnlockAndUnpinAncestors(Transaction *txn);
+  
+  // 3. 遍历结束后，释放事务里记录的所有锁
+  void UnlockAndUnpinAll(Transaction *txn);
 
   void UpdateRootPageId(int insert_record = 0);
 

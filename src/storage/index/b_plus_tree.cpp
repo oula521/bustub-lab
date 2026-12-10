@@ -69,63 +69,57 @@ auto BPLUSTREE_TYPE::FindLeafPage(const KeyType &key) -> page_id_t {
 
 INDEX_TEMPLATE_ARGUMENTS
 auto BPLUSTREE_TYPE::FindLeafPage(const KeyType &key, Transaction *txn, bool is_read) -> Page * {
-    // 1. 树是空的
     if (root_page_id_ == INVALID_PAGE_ID) {
         return nullptr;
     }
 
     page_id_t current_id = root_page_id_;
     Page *frame = buffer_pool_manager_->FetchPage(current_id);
-    if (frame == nullptr) {
-        return nullptr;
-    }
+    if (frame == nullptr) return nullptr;
 
-    // 2. 给根节点加锁
-    if (is_read) {
-        frame->RLatch();
-    } else {
+    // 如果是写操作，先尝试加写锁；如果是读操作，直接加读锁
+    if (!is_read) {
         frame->WLatch();
+    } else {
+        frame->RLatch();
     }
 
     while (current_id != INVALID_PAGE_ID) {
         auto *base = reinterpret_cast<BPlusTreePage *>(frame->GetData());
 
-        // 3. 如果到了叶子节点，直接返回这个带着锁的页面
         if (base->IsLeafPage()) {
-            // 注意：这里千万不要 UnpinPage！把带锁的 page 交给上层去处理
-            return frame;
+            return frame; // 到了叶子节点，返回（锁还在）
         }
 
-        // 4. 如果是内部节点，找下一层的 page_id
         page_id_t next_id = reinterpret_cast<InternalPage *>(base)->Lookup(key, comparator_);
-        
         Page *next_frame = buffer_pool_manager_->FetchPage(next_id);
         if (next_frame == nullptr) {
-            // 如果没拿到，释放当前锁并 Unpin
-            if (is_read) { frame->RUnlatch(); } else { frame->WUnlatch(); }
+            if (is_read) frame->RUnlatch(); else frame->WUnlatch();
             buffer_pool_manager_->UnpinPage(current_id, false);
             return nullptr;
         }
 
-        // 5. 给子节点加锁
+        // 给子节点加锁
         if (is_read) {
             next_frame->RLatch();
+            frame->RUnlatch(); // 读操作：拿到子节点，马上释放父节点
+            buffer_pool_manager_->UnpinPage(current_id, false);
         } else {
+            // 写操作：尝试加写锁
             next_frame->WLatch();
+            // 成功拿到子节点写锁，判断当前节点（父节点）是否安全
+            // 成功拿到子节点写锁，判断当前节点（父节点）是否安全
+            if (IsSafe(base)) {
+                // 如果安全，可以把之前记录的祖先节点锁全放了
+                UnlockAndUnpinAncestors(txn);
+                // 此时可以安全地 Unpin 父节点
+                buffer_pool_manager_->UnpinPage(current_id, false); 
+            } else {
+                // 如果不安全，必须把父节点记入 txn，且【千万不要】在这里 Unpin
+                txn->AddIntoPageSet(frame); 
+            }
         }
 
-        // 6. 释放父节点的锁（Latch Crabbing 精髓：拿到子节点锁后，就可以放掉父节点的锁了）
-        if (is_read) { 
-            frame->RUnlatch(); 
-        } else { 
-            // 提示：严格的写锁并发需要判断“安全节点”，但为了你第一版能先跑通，这里先用读锁的逻辑释放父节点。后续再跟马华敏优化。
-            frame->WUnlatch(); 
-        }
-        
-        // 7. 父节点释放锁后，可以 Unpin 了
-        buffer_pool_manager_->UnpinPage(current_id, false);
-
-        // 8. 继续往下走
         frame = next_frame;
         current_id = next_id;
     }
@@ -941,4 +935,33 @@ template class BPlusTree<GenericKey<16>, RID, GenericComparator<16>>;
 template class BPlusTree<GenericKey<32>, RID, GenericComparator<32>>;
 template class BPlusTree<GenericKey<64>, RID, GenericComparator<64>>;
 
+INDEX_TEMPLATE_ARGUMENTS
+auto BPLUSTREE_TYPE::IsSafe(BPlusTreePage *node) -> bool {
+    if (node->IsLeafPage()) {
+        return node->GetSize() < node->GetMaxSize();
+    } else {
+        return node->GetSize() < node->GetMaxSize();
+    }
+}
+
+INDEX_TEMPLATE_ARGUMENTS
+void BPLUSTREE_TYPE::UnlockAndUnpinAncestors(Transaction *txn) {
+    auto page_set = txn->GetPageSet();
+    if (page_set == nullptr) {
+        return;
+    }
+
+    for (auto page_ptr : *page_set) {
+        // page_ptr 已经是 Page* 了，直接解锁
+        page_ptr->WUnlatch();
+        // 提取出它的 page_id 给 UnpinPage
+        buffer_pool_manager_->UnpinPage(page_ptr->GetPageId(), false);
+    }
+    page_set->clear();
+}
+
+INDEX_TEMPLATE_ARGUMENTS
+void BPLUSTREE_TYPE::UnlockAndUnpinAll(Transaction *txn) {
+    UnlockAndUnpinAncestors(txn);
+}
 }  // namespace bustub
