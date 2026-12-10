@@ -573,7 +573,25 @@ void BPLUSTREE_TYPE::AdjustRoot() {
  * @return : index iterator
  */
 INDEX_TEMPLATE_ARGUMENTS
-auto BPLUSTREE_TYPE::Begin() -> INDEXITERATOR_TYPE { return INDEXITERATOR_TYPE(); }
+auto BPLUSTREE_TYPE::Begin() -> INDEXITERATOR_TYPE {
+  // The leftmost leaf is reached by following the first child of every internal page.
+  page_id_t current_id = root_page_id_;
+  while (current_id != INVALID_PAGE_ID) {
+    auto *frame = buffer_pool_manager_->FetchPage(current_id);
+    if (frame == nullptr) {
+      return End();
+    }
+    auto *base = reinterpret_cast<BPlusTreePage *>(frame->GetData());
+    if (base->IsLeafPage()) {
+      buffer_pool_manager_->UnpinPage(current_id, false);
+      return INDEXITERATOR_TYPE(buffer_pool_manager_, current_id, 0);
+    }
+    page_id_t next_id = reinterpret_cast<InternalPage *>(base)->ValueAt(0);
+    buffer_pool_manager_->UnpinPage(current_id, false);
+    current_id = next_id;
+  }
+  return End();  // Empty tree.
+}
 
 /*
  * Input parameter is low key, find the leaf page that contains the input key
@@ -581,7 +599,29 @@ auto BPLUSTREE_TYPE::Begin() -> INDEXITERATOR_TYPE { return INDEXITERATOR_TYPE()
  * @return : index iterator
  */
 INDEX_TEMPLATE_ARGUMENTS
-auto BPLUSTREE_TYPE::Begin(const KeyType &key) -> INDEXITERATOR_TYPE { return INDEXITERATOR_TYPE(); }
+auto BPLUSTREE_TYPE::Begin(const KeyType &key) -> INDEXITERATOR_TYPE {
+  page_id_t leaf_id = FindLeafPage(key);
+  if (leaf_id == INVALID_PAGE_ID) {
+    return End();  // Empty tree.
+  }
+  auto *leaf_frame = buffer_pool_manager_->FetchPage(leaf_id);
+  if (leaf_frame == nullptr) {
+    return End();
+  }
+  auto *leaf = reinterpret_cast<LeafPage *>(leaf_frame->GetData());
+  int index = leaf->KeyIndex(key, comparator_);  // First entry that is greater than or equal to key.
+  page_id_t next_id = leaf->GetNextPageId();
+  int leaf_size = leaf->GetSize();
+  buffer_pool_manager_->UnpinPage(leaf_id, false);
+  if (index < leaf_size) {
+    return INDEXITERATOR_TYPE(buffer_pool_manager_, leaf_id, index);
+  }
+  // Every key of this leaf is smaller than key, so the answer is the first entry of the next leaf.
+  if (next_id == INVALID_PAGE_ID) {
+    return End();
+  }
+  return INDEXITERATOR_TYPE(buffer_pool_manager_, next_id, 0);
+}
 
 /*
  * Input parameter is void, construct an index iterator representing the end
@@ -589,7 +629,10 @@ auto BPLUSTREE_TYPE::Begin(const KeyType &key) -> INDEXITERATOR_TYPE { return IN
  * @return : index iterator
  */
 INDEX_TEMPLATE_ARGUMENTS
-auto BPLUSTREE_TYPE::End() -> INDEXITERATOR_TYPE { return INDEXITERATOR_TYPE(); }
+auto BPLUSTREE_TYPE::End() -> INDEXITERATOR_TYPE {
+  // A default constructed iterator is the end position (agreed interface: IndexIterator() == End).
+  return INDEXITERATOR_TYPE();
+}
 
 /**
  * @return Page id of the root of this tree
