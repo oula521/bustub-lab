@@ -67,6 +67,129 @@ auto BPLUSTREE_TYPE::FindLeafPage(const KeyType &key) -> page_id_t {
   return INVALID_PAGE_ID;
 }
 
+INDEX_TEMPLATE_ARGUMENTS
+auto BPLUSTREE_TYPE::FindLeafPage(const KeyType &key, Transaction *txn, bool is_read) -> Page * {
+    // 1. 树是空的
+    if (root_page_id_ == INVALID_PAGE_ID) {
+        return nullptr;
+    }
+
+    page_id_t current_id = root_page_id_;
+    Page *frame = buffer_pool_manager_->FetchPage(current_id);
+    if (frame == nullptr) {
+        return nullptr;
+    }
+
+    // 2. 给根节点加锁
+    if (is_read) {
+        frame->RLatch();
+    } else {
+        frame->WLatch();
+    }
+
+    while (current_id != INVALID_PAGE_ID) {
+        auto *base = reinterpret_cast<BPlusTreePage *>(frame->GetData());
+
+        // 3. 如果到了叶子节点，直接返回这个带着锁的页面
+        if (base->IsLeafPage()) {
+            // 注意：这里千万不要 UnpinPage！把带锁的 page 交给上层去处理
+            return frame;
+        }
+
+        // 4. 如果是内部节点，找下一层的 page_id
+        page_id_t next_id = reinterpret_cast<InternalPage *>(base)->Lookup(key, comparator_);
+        
+        Page *next_frame = buffer_pool_manager_->FetchPage(next_id);
+        if (next_frame == nullptr) {
+            // 如果没拿到，释放当前锁并 Unpin
+            if (is_read) { frame->RUnlatch(); } else { frame->WUnlatch(); }
+            buffer_pool_manager_->UnpinPage(current_id, false);
+            return nullptr;
+        }
+
+        // 5. 给子节点加锁
+        if (is_read) {
+            next_frame->RLatch();
+        } else {
+            next_frame->WLatch();
+        }
+
+        // 6. 释放父节点的锁（Latch Crabbing 精髓：拿到子节点锁后，就可以放掉父节点的锁了）
+        if (is_read) { 
+            frame->RUnlatch(); 
+        } else { 
+            // 提示：严格的写锁并发需要判断“安全节点”，但为了你第一版能先跑通，这里先用读锁的逻辑释放父节点。后续再跟马华敏优化。
+            frame->WUnlatch(); 
+        }
+        
+        // 7. 父节点释放锁后，可以 Unpin 了
+        buffer_pool_manager_->UnpinPage(current_id, false);
+
+        // 8. 继续往下走
+        frame = next_frame;
+        current_id = next_id;
+    }
+
+    return nullptr;
+}
+
+INDEX_TEMPLATE_ARGUMENTS
+auto BPLUSTREE_TYPE::FindLeftmostLeafPage(Transaction *txn, bool is_read) -> Page * {
+    // 空树直接返回 nullptr
+    if (root_page_id_ == INVALID_PAGE_ID) {
+        return nullptr;
+    }
+
+    page_id_t current_id = root_page_id_;
+    Page *frame = buffer_pool_manager_->FetchPage(current_id);
+    if (frame == nullptr) {
+        return nullptr;
+    }
+
+    // 给根节点加锁
+    if (is_read) {
+        frame->RLatch();
+    } else {
+        frame->WLatch();
+    }
+
+    while (current_id != INVALID_PAGE_ID) {
+        auto *base = reinterpret_cast<BPlusTreePage *>(frame->GetData());
+
+        // 如果到了叶子节点，直接返回
+        if (base->IsLeafPage()) {
+            return frame;
+        }
+
+        // 如果是内部节点，永远找 0 号槽位的子节点（也就是最左边的子节点）
+        page_id_t next_id = reinterpret_cast<InternalPage *>(base)->ValueAt(0);
+        
+        Page *next_frame = buffer_pool_manager_->FetchPage(next_id);
+        if (next_frame == nullptr) {
+            if (is_read) { frame->RUnlatch(); } else { frame->WUnlatch(); }
+            buffer_pool_manager_->UnpinPage(current_id, false);
+            return nullptr;
+        }
+
+        // 给子节点加锁
+        if (is_read) {
+            next_frame->RLatch();
+        } else {
+            next_frame->WLatch();
+        }
+
+        // 释放父节点的锁，并 Unpin 父节点
+        if (is_read) { frame->RUnlatch(); } else { frame->WUnlatch(); }
+        buffer_pool_manager_->UnpinPage(current_id, false);
+
+        // 继续往下走
+        frame = next_frame;
+        current_id = next_id;
+    }
+
+    return nullptr;
+}
+
 /*****************************************************************************
  * SEARCH
  *****************************************************************************/
@@ -75,29 +198,6 @@ auto BPLUSTREE_TYPE::FindLeafPage(const KeyType &key) -> page_id_t {
  * This method is used for point query
  * @return : true means key exists
  */
-INDEX_TEMPLATE_ARGUMENTS
-auto BPLUSTREE_TYPE::GetValue(const KeyType &key, std::vector<ValueType> *result, Transaction *transaction) -> bool {
-  (void)transaction;
-  if (result == nullptr) {
-    return false;
-  }
-  page_id_t leaf_id = FindLeafPage(key);
-  if (leaf_id == INVALID_PAGE_ID) {
-    return false;  // Empty tree.
-  }
-  auto *leaf_frame = buffer_pool_manager_->FetchPage(leaf_id);
-  if (leaf_frame == nullptr) {
-    return false;
-  }
-  auto *leaf = reinterpret_cast<LeafPage *>(leaf_frame->GetData());
-  ValueType value;
-  bool found = leaf->Lookup(key, value, comparator_);
-  if (found) {
-    result->push_back(value);
-  }
-  buffer_pool_manager_->UnpinPage(leaf_id, false);
-  return found;
-}
 
 /*****************************************************************************
  * INSERTION
@@ -109,6 +209,27 @@ auto BPLUSTREE_TYPE::GetValue(const KeyType &key, std::vector<ValueType> *result
  * @return: since we only support unique key, if user try to insert duplicate
  * keys return false, otherwise return true.
  */
+ INDEX_TEMPLATE_ARGUMENTS
+auto BPLUSTREE_TYPE::GetValue(const KeyType &key, std::vector<ValueType> *result, Transaction *transaction) -> bool {
+    // 调用你的并发查找接口 (is_read = true)
+    Page *leaf_frame = FindLeafPage(key, transaction, true);
+    if (leaf_frame == nullptr) {
+        return false; 
+    }
+
+    auto *leaf = reinterpret_cast<LeafPage *>(leaf_frame->GetData());
+    ValueType value;
+    bool found = leaf->Lookup(key, value, comparator_);
+    if (found) {
+        result->push_back(value);
+    }
+
+    // 重要：用完必须解锁并 Unpin
+    leaf_frame->RUnlatch(); 
+    buffer_pool_manager_->UnpinPage(leaf_frame->GetPageId(), false); 
+
+    return found;
+}
 INDEX_TEMPLATE_ARGUMENTS
 auto BPLUSTREE_TYPE::Insert(const KeyType &key, const ValueType &value, Transaction *transaction) -> bool {
   (void)transaction;
@@ -284,6 +405,7 @@ auto BPLUSTREE_TYPE::Insert(const KeyType &key, const ValueType &value, Transact
     buffer_pool_manager_->UnpinPage(parent_id, true);
     buffer_pool_manager_->UnpinPage(new_internal_id, true);
     insert_into_parent(parent_id, promoted, new_internal_id);
+    return;
   };
 
   insert_into_parent(leaf_id, middle_key, right_id);
