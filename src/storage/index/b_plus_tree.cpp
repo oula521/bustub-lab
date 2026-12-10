@@ -1,5 +1,6 @@
 #include <fstream>
 #include <functional>
+#include <mutex>  // NOLINT
 #include <string>
 #include <vector>
 
@@ -67,6 +68,129 @@ auto BPLUSTREE_TYPE::FindLeafPage(const KeyType &key) -> page_id_t {
   return INVALID_PAGE_ID;
 }
 
+INDEX_TEMPLATE_ARGUMENTS
+auto BPLUSTREE_TYPE::FindLeafPage(const KeyType &key, Transaction *txn, bool is_read) -> Page * {
+    // 1. 树是空的
+    if (root_page_id_ == INVALID_PAGE_ID) {
+        return nullptr;
+    }
+
+    page_id_t current_id = root_page_id_;
+    Page *frame = buffer_pool_manager_->FetchPage(current_id);
+    if (frame == nullptr) {
+        return nullptr;
+    }
+
+    // 2. 给根节点加锁
+    if (is_read) {
+        frame->RLatch();
+    } else {
+        frame->WLatch();
+    }
+
+    while (current_id != INVALID_PAGE_ID) {
+        auto *base = reinterpret_cast<BPlusTreePage *>(frame->GetData());
+
+        // 3. 如果到了叶子节点，直接返回这个带着锁的页面
+        if (base->IsLeafPage()) {
+            // 注意：这里千万不要 UnpinPage！把带锁的 page 交给上层去处理
+            return frame;
+        }
+
+        // 4. 如果是内部节点，找下一层的 page_id
+        page_id_t next_id = reinterpret_cast<InternalPage *>(base)->Lookup(key, comparator_);
+        
+        Page *next_frame = buffer_pool_manager_->FetchPage(next_id);
+        if (next_frame == nullptr) {
+            // 如果没拿到，释放当前锁并 Unpin
+            if (is_read) { frame->RUnlatch(); } else { frame->WUnlatch(); }
+            buffer_pool_manager_->UnpinPage(current_id, false);
+            return nullptr;
+        }
+
+        // 5. 给子节点加锁
+        if (is_read) {
+            next_frame->RLatch();
+        } else {
+            next_frame->WLatch();
+        }
+
+        // 6. 释放父节点的锁（Latch Crabbing 精髓：拿到子节点锁后，就可以放掉父节点的锁了）
+        if (is_read) { 
+            frame->RUnlatch(); 
+        } else { 
+            // 提示：严格的写锁并发需要判断“安全节点”，但为了你第一版能先跑通，这里先用读锁的逻辑释放父节点。后续再跟马华敏优化。
+            frame->WUnlatch(); 
+        }
+        
+        // 7. 父节点释放锁后，可以 Unpin 了
+        buffer_pool_manager_->UnpinPage(current_id, false);
+
+        // 8. 继续往下走
+        frame = next_frame;
+        current_id = next_id;
+    }
+
+    return nullptr;
+}
+
+INDEX_TEMPLATE_ARGUMENTS
+auto BPLUSTREE_TYPE::FindLeftmostLeafPage(Transaction *txn, bool is_read) -> Page * {
+    // 空树直接返回 nullptr
+    if (root_page_id_ == INVALID_PAGE_ID) {
+        return nullptr;
+    }
+
+    page_id_t current_id = root_page_id_;
+    Page *frame = buffer_pool_manager_->FetchPage(current_id);
+    if (frame == nullptr) {
+        return nullptr;
+    }
+
+    // 给根节点加锁
+    if (is_read) {
+        frame->RLatch();
+    } else {
+        frame->WLatch();
+    }
+
+    while (current_id != INVALID_PAGE_ID) {
+        auto *base = reinterpret_cast<BPlusTreePage *>(frame->GetData());
+
+        // 如果到了叶子节点，直接返回
+        if (base->IsLeafPage()) {
+            return frame;
+        }
+
+        // 如果是内部节点，永远找 0 号槽位的子节点（也就是最左边的子节点）
+        page_id_t next_id = reinterpret_cast<InternalPage *>(base)->ValueAt(0);
+        
+        Page *next_frame = buffer_pool_manager_->FetchPage(next_id);
+        if (next_frame == nullptr) {
+            if (is_read) { frame->RUnlatch(); } else { frame->WUnlatch(); }
+            buffer_pool_manager_->UnpinPage(current_id, false);
+            return nullptr;
+        }
+
+        // 给子节点加锁
+        if (is_read) {
+            next_frame->RLatch();
+        } else {
+            next_frame->WLatch();
+        }
+
+        // 释放父节点的锁，并 Unpin 父节点
+        if (is_read) { frame->RUnlatch(); } else { frame->WUnlatch(); }
+        buffer_pool_manager_->UnpinPage(current_id, false);
+
+        // 继续往下走
+        frame = next_frame;
+        current_id = next_id;
+    }
+
+    return nullptr;
+}
+
 /*****************************************************************************
  * SEARCH
  *****************************************************************************/
@@ -75,29 +199,6 @@ auto BPLUSTREE_TYPE::FindLeafPage(const KeyType &key) -> page_id_t {
  * This method is used for point query
  * @return : true means key exists
  */
-INDEX_TEMPLATE_ARGUMENTS
-auto BPLUSTREE_TYPE::GetValue(const KeyType &key, std::vector<ValueType> *result, Transaction *transaction) -> bool {
-  (void)transaction;
-  if (result == nullptr) {
-    return false;
-  }
-  page_id_t leaf_id = FindLeafPage(key);
-  if (leaf_id == INVALID_PAGE_ID) {
-    return false;  // Empty tree.
-  }
-  auto *leaf_frame = buffer_pool_manager_->FetchPage(leaf_id);
-  if (leaf_frame == nullptr) {
-    return false;
-  }
-  auto *leaf = reinterpret_cast<LeafPage *>(leaf_frame->GetData());
-  ValueType value;
-  bool found = leaf->Lookup(key, value, comparator_);
-  if (found) {
-    result->push_back(value);
-  }
-  buffer_pool_manager_->UnpinPage(leaf_id, false);
-  return found;
-}
 
 /*****************************************************************************
  * INSERTION
@@ -109,159 +210,238 @@ auto BPLUSTREE_TYPE::GetValue(const KeyType &key, std::vector<ValueType> *result
  * @return: since we only support unique key, if user try to insert duplicate
  * keys return false, otherwise return true.
  */
+ INDEX_TEMPLATE_ARGUMENTS
+auto BPLUSTREE_TYPE::GetValue(const KeyType &key, std::vector<ValueType> *result, Transaction *transaction) -> bool {
+    // 调用你的并发查找接口 (is_read = true)
+    Page *leaf_frame = FindLeafPage(key, transaction, true);
+    if (leaf_frame == nullptr) {
+        return false; 
+    }
+
+    auto *leaf = reinterpret_cast<LeafPage *>(leaf_frame->GetData());
+    ValueType value;
+    bool found = leaf->Lookup(key, value, comparator_);
+    if (found) {
+        result->push_back(value);
+    }
+
+    // 重要：用完必须解锁并 Unpin
+    leaf_frame->RUnlatch(); 
+    buffer_pool_manager_->UnpinPage(leaf_frame->GetPageId(), false); 
+
+    return found;
+}
 INDEX_TEMPLATE_ARGUMENTS
 auto BPLUSTREE_TYPE::Insert(const KeyType &key, const ValueType &value, Transaction *transaction) -> bool {
   (void)transaction;
-  if (IsEmpty()) {
-    page_id_t root_id = INVALID_PAGE_ID;
-    auto *root_frame = buffer_pool_manager_->NewPage(&root_id);
-    if (root_frame == nullptr) {
+
+  // Fast path: write-latch only the leaf. An insertion that does not split the leaf
+  // changes nothing above it, so the ancestors visited during the descent can be released.
+  while (true) {
+    page_id_t root_before = root_page_id_;
+    Page *leaf_page = FindLeafPage(key, transaction, false);
+    if (leaf_page == nullptr) {
+      if (!IsEmpty()) {
+        return false;  // The root page exists but could not be fetched.
+      }
+      // No root yet: serialise root creation, then let the next iteration use it.
+      std::lock_guard<std::mutex> root_guard(root_latch_);
+      if (!IsEmpty()) {
+        continue;  // Another thread published a root in the meantime.
+      }
+      page_id_t root_id = INVALID_PAGE_ID;
+      auto *root_frame = buffer_pool_manager_->NewPage(&root_id);
+      if (root_frame == nullptr) {
+        return false;
+      }
+      auto *root = reinterpret_cast<LeafPage *>(root_frame->GetData());
+      page_id_t parent_id = INVALID_PAGE_ID;
+      root->Init(root_id, parent_id, leaf_max_size_);
+      root->Insert(key, value, comparator_);
+      root_page_id_ = root_id;
+      buffer_pool_manager_->UnpinPage(root_id, true);
+      UpdateRootPageId(1);
+      return true;
+    }
+
+    auto *leaf = reinterpret_cast<LeafPage *>(leaf_page->GetData());
+    page_id_t leaf_id = leaf_page->GetPageId();
+    if (leaf->GetSize() + 1 >= leaf->GetMaxSize()) {
+      // Splitting is needed, so release the leaf and use the latched slow path below.
+      leaf_page->WUnlatch();
+      buffer_pool_manager_->UnpinPage(leaf_id, false);
+      break;
+    }
+    int size_before = leaf->GetSize();
+    int size_after = leaf->Insert(key, value, comparator_);
+    if (root_before != root_page_id_) {
+      // The root was replaced while the leaf was located, so the descent may have
+      // started from a stale root: undo and retry from the current root.
+      if (size_after != size_before) {
+        leaf->RemoveAndDeleteRecord(key, comparator_);
+      }
+      leaf_page->WUnlatch();
+      buffer_pool_manager_->UnpinPage(leaf_id, size_after != size_before);
+      continue;
+    }
+    leaf_page->WUnlatch();
+    buffer_pool_manager_->UnpinPage(leaf_id, size_after > size_before);
+    return size_after > size_before;
+  }
+
+  // Slow path: the leaf will overflow, so the separator may travel up to the root.
+  // Latch the whole root-to-leaf path; latches are only ever taken top-down, which
+  // rules out deadlocks with the leaf-only fast path.
+
+  std::vector<Page *> path;  // Latched ancestors, root first.
+  Page *page = nullptr;
+  while (true) {
+    page_id_t root_id = root_page_id_;
+    page = buffer_pool_manager_->FetchPage(root_id);
+    if (page == nullptr) {
       return false;
     }
-    auto *root = reinterpret_cast<LeafPage *>(root_frame->GetData());
-    page_id_t parent_id = INVALID_PAGE_ID;
-    root->Init(root_id, parent_id, leaf_max_size_);
-    root->Insert(key, value, comparator_);
-    root_page_id_ = root_id;
-    buffer_pool_manager_->UnpinPage(root_id, true);
-    UpdateRootPageId(1);
-    return true;
+    page->WLatch();
+    if (root_id == root_page_id_) {
+      break;
+    }
+    // The root was replaced while it was being fetched: retry from the new root.
+    page->WUnlatch();
+    buffer_pool_manager_->UnpinPage(root_id, false);
+  }
+  auto release_path = [&](bool dirty) {
+    if (page != nullptr) {
+      page->WUnlatch();
+      buffer_pool_manager_->UnpinPage(page->GetPageId(), dirty);
+      page = nullptr;
+    }
+    for (auto it = path.rbegin(); it != path.rend(); ++it) {
+      (*it)->WUnlatch();
+      buffer_pool_manager_->UnpinPage((*it)->GetPageId(), dirty);
+    }
+    path.clear();
+  };
+
+  while (!reinterpret_cast<BPlusTreePage *>(page->GetData())->IsLeafPage()) {
+    page_id_t next_id = reinterpret_cast<InternalPage *>(page->GetData())->Lookup(key, comparator_);
+    Page *next = buffer_pool_manager_->FetchPage(next_id);
+    if (next == nullptr) {
+      release_path(false);
+      return false;
+    }
+    next->WLatch();
+    path.push_back(page);
+    page = next;
   }
 
-  page_id_t leaf_id = FindLeafPage(key);
-  BUSTUB_ASSERT(leaf_id != INVALID_PAGE_ID, "a non-empty tree must have a leaf for every key");
-  if (leaf_id == INVALID_PAGE_ID) {
-    return false;
-  }
-
-  auto *leaf_frame = buffer_pool_manager_->FetchPage(leaf_id);
-  if (leaf_frame == nullptr) {
-    return false;
-  }
-  auto *leaf = reinterpret_cast<LeafPage *>(leaf_frame->GetData());
-  int size_before = leaf->GetSize();
-  int size_after = leaf->Insert(key, value, comparator_);
+  auto *target = reinterpret_cast<LeafPage *>(page->GetData());
+  int size_before = target->GetSize();
+  int size_after = target->Insert(key, value, comparator_);
   if (size_after == size_before) {
-    // The leaf page rejects duplicate keys without changing its size.
-    buffer_pool_manager_->UnpinPage(leaf_id, false);
+    release_path(false);
     return false;
   }
-  if (size_after < leaf->GetMaxSize()) {
-    buffer_pool_manager_->UnpinPage(leaf_id, true);
+  if (size_after < target->GetMaxSize()) {
+    // The leaf stopped being full between the two descents; nothing to split.
+    release_path(true);
     return true;
   }
 
-  // The leaf overflowed: move its upper half into a new right sibling.
+  bool ok = true;
   page_id_t right_id = INVALID_PAGE_ID;
   auto *right_frame = buffer_pool_manager_->NewPage(&right_id);
   if (right_frame == nullptr) {
-    // Roll the insertion back, so a failed allocation leaves the tree unchanged.
-    leaf->RemoveAndDeleteRecord(key, comparator_);
-    buffer_pool_manager_->UnpinPage(leaf_id, true);
+    target->RemoveAndDeleteRecord(key, comparator_);
+    release_path(true);
     return false;
   }
   auto *right_leaf = reinterpret_cast<LeafPage *>(right_frame->GetData());
-  right_leaf->Init(right_id, leaf->GetParentPageId(), leaf_max_size_);
-  leaf->MoveHalfTo(right_leaf);  // Also relinks the leaf list.
-  KeyType middle_key = right_leaf->KeyAt(0);
-  buffer_pool_manager_->UnpinPage(leaf_id, true);
+  right_leaf->Init(right_id, target->GetParentPageId(), leaf_max_size_);
+  target->MoveHalfTo(right_leaf);
+  KeyType separator = right_leaf->KeyAt(0);
   buffer_pool_manager_->UnpinPage(right_id, true);
+  page_id_t left_id = page->GetPageId();
+  page_id_t sibling_id = right_id;
 
-  // Add the separator and the new child to the parent, splitting upwards while needed.
-  std::function<void(page_id_t, const KeyType &, page_id_t)> insert_into_parent;
-  insert_into_parent = [&](page_id_t left_id, const KeyType &separator, page_id_t right_sibling_id) {
-    auto *left_frame = buffer_pool_manager_->FetchPage(left_id);
-    BUSTUB_ASSERT(left_frame != nullptr, "buffer pool cannot fetch the split page");
-    if (left_frame == nullptr) {
-      return;
-    }
-    page_id_t parent_id = reinterpret_cast<BPlusTreePage *>(left_frame->GetData())->GetParentPageId();
-    buffer_pool_manager_->UnpinPage(left_id, false);
-
-    if (parent_id == INVALID_PAGE_ID) {
-      // left_id was the root, so the tree grows by one level.
+  int level = static_cast<int>(path.size()) - 1;
+  while (true) {
+    if (level < 0) {
+      // left_id was the root: grow the tree by one level.
       page_id_t new_root_id = INVALID_PAGE_ID;
       auto *new_root_frame = buffer_pool_manager_->NewPage(&new_root_id);
-      BUSTUB_ASSERT(new_root_frame != nullptr, "buffer pool cannot allocate a new root page");
       if (new_root_frame == nullptr) {
-        return;
+        ok = false;
+        break;
       }
       auto *new_root = reinterpret_cast<InternalPage *>(new_root_frame->GetData());
+      page_id_t parent_id = INVALID_PAGE_ID;
       new_root->Init(new_root_id, parent_id, internal_max_size_);
       new_root->SetSize(2);
       new_root->SetKeyAt(0, KeyType{});  // Slot 0 has no separator.
       new_root->SetValueAt(0, left_id);
       new_root->SetKeyAt(1, separator);
-      new_root->SetValueAt(1, right_sibling_id);
-      for (page_id_t child_id : {left_id, right_sibling_id}) {
+      new_root->SetValueAt(1, sibling_id);
+      for (page_id_t child_id : {left_id, sibling_id}) {
         auto *child_frame = buffer_pool_manager_->FetchPage(child_id);
-        BUSTUB_ASSERT(child_frame != nullptr, "buffer pool cannot fetch a child of the new root");
         if (child_frame != nullptr) {
           reinterpret_cast<BPlusTreePage *>(child_frame->GetData())->SetParentPageId(new_root_id);
           buffer_pool_manager_->UnpinPage(child_id, true);
         }
       }
-      root_page_id_ = new_root_id;
+      {
+        std::lock_guard<std::mutex> root_guard(root_latch_);
+        root_page_id_ = new_root_id;
+        UpdateRootPageId(0);
+      }
       buffer_pool_manager_->UnpinPage(new_root_id, true);
-      UpdateRootPageId(0);
-      return;
+      break;
     }
 
-    auto *parent_frame = buffer_pool_manager_->FetchPage(parent_id);
-    BUSTUB_ASSERT(parent_frame != nullptr, "buffer pool cannot fetch the parent page");
-    if (parent_frame == nullptr) {
-      return;
-    }
-    auto *parent = reinterpret_cast<InternalPage *>(parent_frame->GetData());
+    auto *parent = reinterpret_cast<InternalPage *>(path[level]->GetData());
     int parent_size = parent->GetSize();
-    int left_slot = -1;
+    int slot = -1;
     for (int i = 0; i < parent_size; ++i) {
       if (parent->ValueAt(i) == left_id) {
-        left_slot = i;
+        slot = i;
         break;
       }
     }
-    BUSTUB_ASSERT(left_slot >= 0, "the parent page does not reference the split child");
-    BUSTUB_ASSERT(parent_size < parent->GetMaxSize(), "the parent page is full before the separator is added");
-    if (left_slot < 0 || parent_size >= parent->GetMaxSize()) {
-      buffer_pool_manager_->UnpinPage(parent_id, false);
-      return;
+    BUSTUB_ASSERT(slot >= 0, "the latched parent must still reference the split child");
+    if (slot < 0) {
+      ok = false;
+      break;
     }
 
-    // Shift the slots right of the left child one position to the right.
+    // Insert (separator, sibling_id) right after left_id.
     parent->SetSize(parent_size + 1);
-    for (int i = parent_size; i > left_slot + 1; --i) {
+    for (int i = parent_size; i > slot + 1; --i) {
       parent->SetKeyAt(i, parent->KeyAt(i - 1));
       parent->SetValueAt(i, parent->ValueAt(i - 1));
     }
-    parent->SetKeyAt(left_slot + 1, separator);
-    parent->SetValueAt(left_slot + 1, right_sibling_id);
-
-    auto *sibling_frame = buffer_pool_manager_->FetchPage(right_sibling_id);
-    BUSTUB_ASSERT(sibling_frame != nullptr, "buffer pool cannot fetch the new sibling");
+    parent->SetKeyAt(slot + 1, separator);
+    parent->SetValueAt(slot + 1, sibling_id);
+    auto *sibling_frame = buffer_pool_manager_->FetchPage(sibling_id);
     if (sibling_frame != nullptr) {
-      reinterpret_cast<BPlusTreePage *>(sibling_frame->GetData())->SetParentPageId(parent_id);
-      buffer_pool_manager_->UnpinPage(right_sibling_id, true);
+      reinterpret_cast<BPlusTreePage *>(sibling_frame->GetData())->SetParentPageId(path[level]->GetPageId());
+      buffer_pool_manager_->UnpinPage(sibling_id, true);
     }
     if (parent->GetSize() < parent->GetMaxSize()) {
-      buffer_pool_manager_->UnpinPage(parent_id, true);
-      return;
+      break;
     }
 
     // The parent overflowed as well: split it and promote its middle separator.
     page_id_t new_internal_id = INVALID_PAGE_ID;
-    auto *new_internal_frame = buffer_pool_manager_->NewPage(&new_internal_id);
-    BUSTUB_ASSERT(new_internal_frame != nullptr, "buffer pool cannot allocate a new internal page");
-    if (new_internal_frame == nullptr) {
-      buffer_pool_manager_->UnpinPage(parent_id, true);
-      return;
+    auto *new_frame = buffer_pool_manager_->NewPage(&new_internal_id);
+    if (new_frame == nullptr) {
+      ok = false;
+      break;
     }
-    auto *new_internal = reinterpret_cast<InternalPage *>(new_internal_frame->GetData());
+    auto *new_internal = reinterpret_cast<InternalPage *>(new_frame->GetData());
     new_internal->Init(new_internal_id, parent->GetParentPageId(), internal_max_size_);
     int total = parent->GetSize();
     int middle = total / 2;
-    KeyType promoted = parent->KeyAt(middle);
     int moved = total - middle;
+    separator = parent->KeyAt(middle);
     new_internal->SetSize(moved);
     new_internal->SetKeyAt(0, KeyType{});  // Slot 0 takes its bound from the promoted key.
     for (int i = 0; i < moved; ++i) {
@@ -271,23 +451,22 @@ auto BPLUSTREE_TYPE::Insert(const KeyType &key, const ValueType &value, Transact
       }
     }
     parent->SetSize(middle);
-
     for (int i = 0; i < moved; ++i) {
       page_id_t child_id = new_internal->ValueAt(i);
       auto *child_frame = buffer_pool_manager_->FetchPage(child_id);
-      BUSTUB_ASSERT(child_frame != nullptr, "buffer pool cannot fetch a moved child page");
       if (child_frame != nullptr) {
         reinterpret_cast<BPlusTreePage *>(child_frame->GetData())->SetParentPageId(new_internal_id);
         buffer_pool_manager_->UnpinPage(child_id, true);
       }
     }
-    buffer_pool_manager_->UnpinPage(parent_id, true);
     buffer_pool_manager_->UnpinPage(new_internal_id, true);
-    insert_into_parent(parent_id, promoted, new_internal_id);
-  };
+    left_id = path[level]->GetPageId();
+    sibling_id = new_internal_id;
+    --level;
+  }
 
-  insert_into_parent(leaf_id, middle_key, right_id);
-  return true;
+  release_path(true);
+  return ok;
 }
 
 /*****************************************************************************
@@ -573,7 +752,25 @@ void BPLUSTREE_TYPE::AdjustRoot() {
  * @return : index iterator
  */
 INDEX_TEMPLATE_ARGUMENTS
-auto BPLUSTREE_TYPE::Begin() -> INDEXITERATOR_TYPE { return INDEXITERATOR_TYPE(); }
+auto BPLUSTREE_TYPE::Begin() -> INDEXITERATOR_TYPE {
+  // The leftmost leaf is reached by following the first child of every internal page.
+  page_id_t current_id = root_page_id_;
+  while (current_id != INVALID_PAGE_ID) {
+    auto *frame = buffer_pool_manager_->FetchPage(current_id);
+    if (frame == nullptr) {
+      return End();
+    }
+    auto *base = reinterpret_cast<BPlusTreePage *>(frame->GetData());
+    if (base->IsLeafPage()) {
+      buffer_pool_manager_->UnpinPage(current_id, false);
+      return INDEXITERATOR_TYPE(buffer_pool_manager_, current_id, 0);
+    }
+    page_id_t next_id = reinterpret_cast<InternalPage *>(base)->ValueAt(0);
+    buffer_pool_manager_->UnpinPage(current_id, false);
+    current_id = next_id;
+  }
+  return End();  // Empty tree.
+}
 
 /*
  * Input parameter is low key, find the leaf page that contains the input key
@@ -581,7 +778,29 @@ auto BPLUSTREE_TYPE::Begin() -> INDEXITERATOR_TYPE { return INDEXITERATOR_TYPE()
  * @return : index iterator
  */
 INDEX_TEMPLATE_ARGUMENTS
-auto BPLUSTREE_TYPE::Begin(const KeyType &key) -> INDEXITERATOR_TYPE { return INDEXITERATOR_TYPE(); }
+auto BPLUSTREE_TYPE::Begin(const KeyType &key) -> INDEXITERATOR_TYPE {
+  page_id_t leaf_id = FindLeafPage(key);
+  if (leaf_id == INVALID_PAGE_ID) {
+    return End();  // Empty tree.
+  }
+  auto *leaf_frame = buffer_pool_manager_->FetchPage(leaf_id);
+  if (leaf_frame == nullptr) {
+    return End();
+  }
+  auto *leaf = reinterpret_cast<LeafPage *>(leaf_frame->GetData());
+  int index = leaf->KeyIndex(key, comparator_);  // First entry that is greater than or equal to key.
+  page_id_t next_id = leaf->GetNextPageId();
+  int leaf_size = leaf->GetSize();
+  buffer_pool_manager_->UnpinPage(leaf_id, false);
+  if (index < leaf_size) {
+    return INDEXITERATOR_TYPE(buffer_pool_manager_, leaf_id, index);
+  }
+  // Every key of this leaf is smaller than key, so the answer is the first entry of the next leaf.
+  if (next_id == INVALID_PAGE_ID) {
+    return End();
+  }
+  return INDEXITERATOR_TYPE(buffer_pool_manager_, next_id, 0);
+}
 
 /*
  * Input parameter is void, construct an index iterator representing the end
@@ -589,7 +808,10 @@ auto BPLUSTREE_TYPE::Begin(const KeyType &key) -> INDEXITERATOR_TYPE { return IN
  * @return : index iterator
  */
 INDEX_TEMPLATE_ARGUMENTS
-auto BPLUSTREE_TYPE::End() -> INDEXITERATOR_TYPE { return INDEXITERATOR_TYPE(); }
+auto BPLUSTREE_TYPE::End() -> INDEXITERATOR_TYPE {
+  // A default constructed iterator is the end position (agreed interface: IndexIterator() == End).
+  return INDEXITERATOR_TYPE();
+}
 
 /**
  * @return Page id of the root of this tree

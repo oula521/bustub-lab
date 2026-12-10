@@ -10,6 +10,7 @@
 //===----------------------------------------------------------------------===//
 #pragma once
 
+#include <mutex>  // NOLINT
 #include <queue>
 #include <string>
 #include <vector>
@@ -78,6 +79,8 @@ class BPlusTree {
   // Return the page id of the leaf page that should hold key, or INVALID_PAGE_ID when the tree is empty.
   // The returned page is not pinned: the caller fetches and unpins it.
   auto FindLeafPage(const KeyType &key) -> page_id_t;
+  auto FindLeafPage(const KeyType &key, Transaction *txn, bool is_read) -> Page *;
+  auto FindLeftmostLeafPage(Transaction *txn, bool is_read) -> Page *;
 
   void UpdateRootPageId(int insert_record = 0);
 
@@ -103,6 +106,9 @@ class BPlusTree {
   KeyComparator comparator_;
   int leaf_max_size_;
   int internal_max_size_;
+  // Serialises root creation and root id publication: while the tree has no root there
+  // is no page to latch, and two inserts must not install two different roots.
+  std::mutex root_latch_;
 };
 
 }  // namespace bustub
