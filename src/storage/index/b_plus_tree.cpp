@@ -1,7 +1,11 @@
+#include <algorithm>
 #include <fstream>
 #include <functional>
 #include <mutex>  // NOLINT
+#include <optional>
 #include <string>
+#include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "common/exception.h"
@@ -501,12 +505,6 @@ void BPLUSTREE_TYPE::RemoveChild(InternalPage *page, int slot) {
 }
 
 INDEX_TEMPLATE_ARGUMENTS
-auto BPLUSTREE_TYPE::FetchTreePage(page_id_t page_id) -> BPlusTreePage * {
-  auto *frame = buffer_pool_manager_->FetchPage(page_id);
-  return frame == nullptr ? nullptr : reinterpret_cast<BPlusTreePage *>(frame->GetData());
-}
-
-INDEX_TEMPLATE_ARGUMENTS
 auto BPLUSTREE_TYPE::FindChildSlot(const InternalPage *parent, page_id_t child_id) -> int {
   for (int i = 0; i < parent->GetSize(); ++i) {
     if (parent->ValueAt(i) == child_id) {
@@ -551,214 +549,368 @@ void BPLUSTREE_TYPE::MergeInternal(InternalPage *left, const InternalPage *right
   }
 }
 
-// The caller releases the rebalanced pages before fetching their moved children.
+// Owns just this operation's suffix of the transaction page set.
 INDEX_TEMPLATE_ARGUMENTS
-void BPLUSTREE_TYPE::ReparentChildren(const std::vector<page_id_t> &children, page_id_t parent_id) {
-  for (page_id_t child_id : children) {
-    auto *child = FetchTreePage(child_id);
-    if (child == nullptr) {
-      throw Exception("Cannot fetch a moved B+ tree child");
+class BPLUSTREE_TYPE::DeleteContext {
+ public:
+  DeleteContext(BufferPoolManager *bpm, Transaction *txn)
+      : bpm_(bpm),
+        txn_(txn == nullptr ? &local_txn_.emplace(INVALID_TXN_ID) : txn),
+        path_(*txn_->GetPageSet()),
+        start_(path_.size()) {}
+
+  ~DeleteContext() {
+    ReleasePath();
+    while (!held_.empty()) {
+      Release(held_.begin()->second.page);
     }
-    child->SetParentPageId(parent_id);
-    buffer_pool_manager_->UnpinPage(child_id, true);
+    // A traversal can have pinned the former root before noticing its replacement.
+    // Those traversals can finish now that all our latches have been released.
+    for (auto id : retired_) {
+      while (!bpm_->DeletePage(id)) {
+        std::this_thread::yield();
+      }
+      txn_->GetDeletedPageSet()->erase(id);
+    }
   }
+
+  auto Lock(page_id_t id) -> Page * {
+    auto it = held_.find(id);
+    if (it != held_.end()) {
+      return it->second.page;
+    }
+    auto *page = bpm_->FetchPage(id);
+    if (page != nullptr) {
+      page->WLatch();
+      held_.emplace(id, HeldPage{page, false});
+    }
+    return page;
+  }
+
+  // A structural repair can use the buffer space returned by a lower merge.
+  auto LockAfterMerge(page_id_t id) -> Page * {
+    auto *page = Lock(id);
+    while (page == nullptr) {
+      std::this_thread::yield();
+      page = Lock(id);
+    }
+    return page;
+  }
+
+  void Release(Page *page) {
+    auto id = page->GetPageId();
+    bool dirty = held_.at(id).dirty;
+    held_.erase(id);
+    page->WUnlatch();
+    bpm_->UnpinPage(id, dirty);
+  }
+
+  void Dirty(Page *page) { held_.at(page->GetPageId()).dirty = true; }
+
+  void Retire(Page *page) {
+    auto id = page->GetPageId();
+    if (txn_->GetDeletedPageSet()->count(id) == 0) {
+      txn_->AddIntoDeletedPageSet(id);
+      retired_.push_back(id);
+    }
+    Release(page);
+  }
+
+  void Push(Page *page) { txn_->AddIntoPageSet(page); }
+  void Pop() { path_.pop_back(); }
+  auto Size() const -> size_t { return path_.size() - start_; }
+  auto At(size_t level) -> Page *& { return path_.at(start_ + level); }
+  auto Level(Page *page) -> size_t {
+    size_t level = 0;
+    while (At(level) != page) {
+      ++level;
+    }
+    return level;
+  }
+
+  void DropRoot() {
+    auto *root = At(0);
+    path_.erase(path_.begin() + start_);
+    Retire(root);
+  }
+
+  void ReleasePath() {
+    for (size_t i = 0; i < Size(); ++i) {
+      Release(At(i));
+    }
+    path_.erase(path_.begin() + start_, path_.end());
+  }
+
+  static auto Node(Page *page) -> BPlusTreePage * { return reinterpret_cast<BPlusTreePage *>(page->GetData()); }
+  static auto Internal(Page *page) -> InternalPage * { return reinterpret_cast<InternalPage *>(page->GetData()); }
+
+  // Moved children can include a still-latched page on a unary descent.
+  void Reparent(page_id_t id, page_id_t parent_id) {
+    bool already_held = held_.count(id) != 0;
+    auto *page = LockAfterMerge(id);
+    Node(page)->SetParentPageId(parent_id);
+    Dirty(page);
+    if (!already_held) {
+      Release(page);
+    }
+  }
+
+ private:
+  struct HeldPage {
+    Page *page;
+    bool dirty;
+  };
+  BufferPoolManager *bpm_;
+  std::optional<Transaction> local_txn_;
+  Transaction *txn_;
+  std::deque<Page *> &path_;
+  size_t start_;
+  std::unordered_map<page_id_t, HeldPage> held_;
+  std::vector<page_id_t> retired_;
+};
+
+INDEX_TEMPLATE_ARGUMENTS
+auto BPLUSTREE_TYPE::FindDeleteLeaf(const KeyType &key, DeleteContext &ctx) -> Page * {
+  Page *page;
+  while (true) {
+    page_id_t root_id = root_page_id_;
+    if (root_id == INVALID_PAGE_ID || (page = ctx.Lock(root_id)) == nullptr) {
+      return nullptr;
+    }
+    if (root_id == root_page_id_) {
+      break;
+    }
+    ctx.Release(page);
+  }
+
+  while (!DeleteContext::Node(page)->IsLeafPage()) {
+    ctx.Push(page);
+    auto *child = ctx.Lock(DeleteContext::Internal(page)->Lookup(key, comparator_));
+    if (child == nullptr) {
+      return nullptr;
+    }
+    auto *node = DeleteContext::Node(child);
+    if (node->GetSize() > node->GetMinSize()) {
+      ctx.ReleasePath();
+    }
+    page = child;
+  }
+  ctx.Push(page);
+  return page;
+}
+
+// Examine the right sibling first, then the left, retaining only the selected latch.
+INDEX_TEMPLATE_ARGUMENTS
+auto BPLUSTREE_TYPE::ChooseDeleteSibling(DeleteContext &ctx, size_t level, bool after_merge) -> DeleteRepair {
+  auto *parent = DeleteContext::Internal(ctx.At(level - 1));
+  int slot = FindChildSlot(parent, ctx.At(level)->GetPageId());
+  int merge_slot = -1;
+  auto lock_sibling = [&](int index) {
+    auto id = parent->ValueAt(index);
+    return after_merge ? ctx.LockAfterMerge(id) : ctx.Lock(id);
+  };
+  for (int candidate : {slot + 1, slot - 1}) {
+    if (candidate < 0 || candidate >= parent->GetSize()) {
+      continue;
+    }
+    auto *sibling = lock_sibling(candidate);
+    if (sibling == nullptr) {
+      return {};
+    }
+    auto *node = DeleteContext::Node(sibling);
+    if (node->GetSize() > node->GetMinSize()) {
+      return {sibling, std::max(slot, candidate), candidate > slot, true};
+    }
+    if (merge_slot < 0) {
+      merge_slot = candidate;
+    }
+    ctx.Release(sibling);
+  }
+  if (merge_slot < 0) {
+    return {};
+  }
+  return {lock_sibling(merge_slot), std::max(slot, merge_slot), merge_slot > slot, false};
+}
+
+INDEX_TEMPLATE_ARGUMENTS
+auto BPLUSTREE_TYPE::ApplyDeleteRepair(DeleteContext &ctx, size_t level, const DeleteRepair &repair) -> Page * {
+  auto *page = ctx.At(level);
+  auto *parent_page = ctx.At(level - 1);
+  auto *parent = DeleteContext::Internal(parent_page);
+  auto *sibling = repair.sibling;
+  bool leaf = DeleteContext::Node(page)->IsLeafPage();
+  ctx.Dirty(parent_page);
+  if (repair.borrow) {
+    ctx.Dirty(page);
+    ctx.Dirty(sibling);
+    if (leaf) {
+      auto *recipient = reinterpret_cast<LeafPage *>(page->GetData());
+      auto *donor = reinterpret_cast<LeafPage *>(sibling->GetData());
+      if (repair.from_right) {
+        donor->MoveFirstToEndOf(recipient);
+        parent->SetKeyAt(repair.separator, donor->KeyAt(0));
+      } else {
+        donor->MoveLastToFrontOf(recipient);
+        parent->SetKeyAt(repair.separator, recipient->KeyAt(0));
+      }
+    } else {
+      auto *donor = DeleteContext::Internal(sibling);
+      auto moved = donor->ValueAt(repair.from_right ? 0 : donor->GetSize() - 1);
+      RedistributeInternal(DeleteContext::Internal(page), donor, parent, repair.separator, repair.from_right);
+      ctx.Reparent(moved, page->GetPageId());
+    }
+    ctx.Release(sibling);
+    return page;
+  }
+
+  auto *left = repair.from_right ? page : sibling;
+  auto *right = repair.from_right ? sibling : page;
+  int moved_start = DeleteContext::Node(left)->GetSize();
+  ctx.Dirty(left);
+  if (leaf) {
+    ctx.Dirty(right);
+    reinterpret_cast<LeafPage *>(right->GetData())->MoveAllTo(reinterpret_cast<LeafPage *>(left->GetData()));
+  } else {
+    MergeInternal(DeleteContext::Internal(left), DeleteContext::Internal(right), parent->KeyAt(repair.separator));
+  }
+  RemoveChild(parent, repair.separator);
+  ctx.At(level) = left;
+  ctx.Retire(right);
+  if (!leaf) {
+    auto *survivor = DeleteContext::Internal(left);
+    for (int i = moved_start; i < survivor->GetSize(); ++i) {
+      ctx.Reparent(survivor->ValueAt(i), left->GetPageId());
+    }
+  }
+  return left;
+}
+
+// A legal unary internal page has a minimum of one child. Expand it from
+// above before repairing its child; this preserves even a nonempty leaf.
+INDEX_TEMPLATE_ARGUMENTS
+auto BPLUSTREE_TYPE::ExpandDeleteParent(DeleteContext &ctx, Page *child) -> bool {
+  size_t level = ctx.Level(child);
+  auto *parent = ctx.At(level - 1);
+  if (DeleteContext::Node(parent)->GetSize() > 1) {
+    return true;
+  }
+  if (!ExpandDeleteParent(ctx, parent)) {
+    return false;
+  }
+  level = ctx.Level(child) - 1;
+  auto repair = ChooseDeleteSibling(ctx, level, false);
+  if (repair.sibling == nullptr) {
+    return false;
+  }
+
+  auto *grandparent = ctx.At(level - 1);
+  bool shrink =
+      !repair.borrow && grandparent->GetPageId() == root_page_id_ && DeleteContext::Node(grandparent)->GetSize() == 2;
+  // A unary expansion still has its lower path pinned. Reserve the borrowed
+  // child before changing any slots, even with a small buffer pool.
+  Page *borrowed = nullptr;
+  if (repair.borrow) {
+    auto *donor = DeleteContext::Internal(repair.sibling);
+    borrowed = ctx.Lock(donor->ValueAt(repair.from_right ? 0 : donor->GetSize() - 1));
+    if (borrowed == nullptr) {
+      return false;
+    }
+  }
+
+  auto *survivor = ApplyDeleteRepair(ctx, level, repair);
+  if (borrowed != nullptr) {
+    ctx.Release(borrowed);
+  }
+  if (shrink) {
+    AdjustRoot(ctx, ctx.LockAfterMerge(HEADER_PAGE_ID), survivor);
+  }
+  return true;
 }
 
 INDEX_TEMPLATE_ARGUMENTS
 void BPLUSTREE_TYPE::Remove(const KeyType &key, Transaction *transaction) {
-  (void)transaction;
-  page_id_t leaf_id = FindLeafPage(key);
-  if (leaf_id != INVALID_PAGE_ID) {
-    RemoveAndRebalance(leaf_id, &key);
+  DeleteContext ctx(buffer_pool_manager_, transaction);
+  auto *page = FindDeleteLeaf(key, ctx);
+  if (page == nullptr) {
+    return;
   }
-}
-
-INDEX_TEMPLATE_ARGUMENTS
-auto BPLUSTREE_TYPE::RemoveAndRebalance(page_id_t node_id, const KeyType *key) -> bool {
-  bool expand_unary = key == nullptr;
-  auto *node = FetchTreePage(node_id);
-  if (node == nullptr) {
-    return false;
-  }
-  auto *leaf = key == nullptr ? nullptr : static_cast<LeafPage *>(node);
+  auto *leaf = reinterpret_cast<LeafPage *>(page->GetData());
   ValueType value;
-  if (leaf != nullptr && !leaf->Lookup(*key, value, comparator_)) {
-    buffer_pool_manager_->UnpinPage(node_id, false);
-    return false;
+  if (!leaf->Lookup(key, value, comparator_)) {
+    return;
   }
 
-  // Delay removing the record until the first repair has its pages pinned.
-  // Each merge then frees a frame before the next level needs one.
+  bool underflow = page->GetPageId() != root_page_id_ && leaf->GetSize() <= leaf->GetMinSize();
+  if (underflow && !ExpandDeleteParent(ctx, page)) {
+    return;
+  }
+  if (page->GetPageId() == root_page_id_ && leaf->GetSize() == 1) {
+    auto *header = ctx.Lock(HEADER_PAGE_ID);
+    if (header == nullptr) {
+      return;
+    }
+    leaf->RemoveAndDeleteRecord(key, comparator_);
+    ctx.Dirty(page);
+    AdjustRoot(ctx, header, nullptr);
+    return;
+  }
+
+  DeleteRepair repair;
+  if (underflow) {
+    repair = ChooseDeleteSibling(ctx, ctx.Size() - 1, false);
+    if (repair.sibling == nullptr) {
+      return;
+    }
+  }
+  leaf->RemoveAndDeleteRecord(key, comparator_);
+  ctx.Dirty(page);
+  if (!underflow) {
+    return;
+  }
+
   while (true) {
-    int remaining = node->GetSize() - (leaf != nullptr ? 1 : 0);
-    if (node->IsRootPage() || (!expand_unary && remaining >= node->GetMinSize())) {
-      if (leaf != nullptr) {
-        leaf->RemoveAndDeleteRecord(*key, comparator_);
-      }
-      bool adjust_root = node->IsRootPage() && remaining <= (node->IsLeafPage() ? 0 : 1);
-      buffer_pool_manager_->UnpinPage(node_id, leaf != nullptr);
-      if (adjust_root) {
-        AdjustRoot();
-      }
-      return true;
+    auto *survivor = ApplyDeleteRepair(ctx, ctx.Size() - 1, repair);
+    ctx.Pop();
+    auto *parent = ctx.At(ctx.Size() - 1);
+    auto *parent_node = DeleteContext::Node(parent);
+    if (parent->GetPageId() == root_page_id_ && parent_node->GetSize() == 1) {
+      AdjustRoot(ctx, ctx.LockAfterMerge(HEADER_PAGE_ID), survivor);
+      ctx.Release(survivor);
+      return;
     }
-
-    page_id_t parent_id = node->GetParentPageId();
-    auto *parent = static_cast<InternalPage *>(FetchTreePage(parent_id));
-    if (parent == nullptr) {
-      buffer_pool_manager_->UnpinPage(node_id, false);
-      return false;
+    ctx.Release(survivor);
+    if (repair.borrow || parent->GetPageId() == root_page_id_ || parent_node->GetSize() >= parent_node->GetMinSize()) {
+      return;
     }
-
-    if (parent->GetSize() == 1) {
-      // A small internal page can legally have one child. Expand it first
-      // so the node can borrow or merge without dropping a nonempty subtree.
-      buffer_pool_manager_->UnpinPage(parent_id, false);
-      buffer_pool_manager_->UnpinPage(node_id, false);
-      if (!RemoveAndRebalance(parent_id, nullptr)) {
-        return false;
-      }
-      node = FetchTreePage(node_id);
-      if (node == nullptr) {
-        return false;
-      }
-      if (leaf != nullptr) {
-        leaf = static_cast<LeafPage *>(node);
-      }
-      continue;
-    }
-
-    int slot = FindChildSlot(parent, node_id);
-    int sibling_slot = -1;
-    BPlusTreePage *sibling = nullptr;
-    bool borrow = false;
-    for (int candidate : {slot + 1, slot - 1}) {
-      if (candidate < 0 || candidate >= parent->GetSize()) {
-        continue;
-      }
-      auto *page = FetchTreePage(parent->ValueAt(candidate));
-      if (page == nullptr) {
-        buffer_pool_manager_->UnpinPage(parent_id, false);
-        buffer_pool_manager_->UnpinPage(node_id, false);
-        return false;
-      }
-      borrow = page->GetSize() > page->GetMinSize();
-      if (borrow || sibling_slot < 0) {
-        sibling_slot = candidate;
-      }
-      if (borrow) {
-        sibling = page;
-        break;
-      }
-      buffer_pool_manager_->UnpinPage(page->GetPageId(), false);
-    }
-
-    if (sibling_slot >= 0 && sibling == nullptr) {
-      sibling = FetchTreePage(parent->ValueAt(sibling_slot));
-      if (sibling == nullptr) {
-        buffer_pool_manager_->UnpinPage(parent_id, false);
-        buffer_pool_manager_->UnpinPage(node_id, false);
-        return false;
-      }
-    }
-
-    if (leaf != nullptr) {
-      leaf->RemoveAndDeleteRecord(*key, comparator_);
-    }
-    bool sibling_on_right = sibling_slot > slot;
-    int separator = sibling_on_right ? sibling_slot : slot;
-    page_id_t sibling_id = sibling->GetPageId();
-    page_id_t survivor_id = node_id;
-    page_id_t removed_id = INVALID_PAGE_ID;
-    std::vector<page_id_t> moved_children;
-
-    if (borrow) {
-      if (leaf != nullptr) {
-        auto *donor = static_cast<LeafPage *>(sibling);
-        if (sibling_on_right) {
-          donor->MoveFirstToEndOf(leaf);
-          parent->SetKeyAt(separator, donor->KeyAt(0));
-        } else {
-          donor->MoveLastToFrontOf(leaf);
-          parent->SetKeyAt(separator, leaf->KeyAt(0));
-        }
-      } else {
-        auto *recipient = static_cast<InternalPage *>(node);
-        auto *donor = static_cast<InternalPage *>(sibling);
-        moved_children.push_back(donor->ValueAt(sibling_on_right ? 0 : donor->GetSize() - 1));
-        RedistributeInternal(recipient, donor, parent, separator, sibling_on_right);
-      }
-    } else {
-      auto *left = sibling_on_right ? node : sibling;
-      auto *right = sibling_on_right ? sibling : node;
-      survivor_id = left->GetPageId();
-      removed_id = right->GetPageId();
-      if (leaf != nullptr) {
-        static_cast<LeafPage *>(right)->MoveAllTo(static_cast<LeafPage *>(left));
-      } else {
-        auto *source = static_cast<InternalPage *>(right);
-        moved_children.reserve(source->GetSize());
-        for (int i = 0; i < source->GetSize(); ++i) {
-          moved_children.push_back(source->ValueAt(i));
-        }
-        MergeInternal(static_cast<InternalPage *>(left), source, parent->KeyAt(separator));
-      }
-      RemoveChild(parent, separator);
-    }
-
-    buffer_pool_manager_->UnpinPage(node_id, borrow || node_id == survivor_id || leaf != nullptr);
-    buffer_pool_manager_->UnpinPage(sibling_id, borrow || sibling_id == survivor_id || leaf != nullptr);
-    buffer_pool_manager_->UnpinPage(parent_id, true);
-    if (!borrow) {
-      buffer_pool_manager_->DeletePage(removed_id);
-    }
-    ReparentChildren(moved_children, survivor_id);
-    if (borrow) {
-      return true;
-    }
-
-    leaf = nullptr;
-    expand_unary = false;
-    node_id = parent_id;
-    node = FetchTreePage(node_id);
-    if (node == nullptr) {
-      return false;
-    }
+    repair = ChooseDeleteSibling(ctx, ctx.Size() - 1, true);
   }
 }
 
 INDEX_TEMPLATE_ARGUMENTS
-void BPLUSTREE_TYPE::AdjustRoot() {
-  while (auto *root = FetchTreePage(root_page_id_)) {
-    page_id_t old_root_id = root_page_id_;
-    int size = root->GetSize();
-    bool is_leaf = root->IsLeafPage();
-    page_id_t child_id = !is_leaf && size == 1 ? static_cast<InternalPage *>(root)->ValueAt(0) : INVALID_PAGE_ID;
-    buffer_pool_manager_->UnpinPage(old_root_id, false);
-    if (size > (is_leaf ? 0 : 1)) {
-      return;
-    }
-    if (child_id != INVALID_PAGE_ID) {
-      ReparentChildren({child_id}, INVALID_PAGE_ID);
-    }
-    root_page_id_ = child_id;
-    UpdateRootPageId(0);
-    if (IsEmpty()) {
-      // Insert creates a header record when starting an empty tree. Remove the
-      // invalid record so the next first insertion can persist its new root.
-      auto *frame = buffer_pool_manager_->FetchPage(HEADER_PAGE_ID);
-      if (frame != nullptr) {
-        auto *header = reinterpret_cast<HeaderPage *>(frame->GetData());
-        page_id_t stored_root;
-        bool dirty = header->GetRootId(index_name_, &stored_root) && header->DeleteRecord(index_name_);
-        buffer_pool_manager_->UnpinPage(HEADER_PAGE_ID, dirty);
+void BPLUSTREE_TYPE::AdjustRoot(DeleteContext &ctx, Page *header, Page *child) {
+  // Insert publishes while holding the old root page latch, then root_latch_.
+  // Match that order and publish only once the header and child are updated.
+  {
+    std::lock_guard<std::mutex> root_guard(root_latch_);
+    auto *record = reinterpret_cast<HeaderPage *>(header->GetData());
+    if (child == nullptr) {
+      page_id_t old_id;
+      if (record->GetRootId(index_name_, &old_id)) {
+        record->DeleteRecord(index_name_);
+        ctx.Dirty(header);
       }
-    }
-    buffer_pool_manager_->DeletePage(old_root_id);
-    if (IsEmpty()) {
-      return;
+      root_page_id_ = INVALID_PAGE_ID;
+    } else {
+      DeleteContext::Node(child)->SetParentPageId(INVALID_PAGE_ID);
+      ctx.Dirty(child);
+      if (record->UpdateRecord(index_name_, child->GetPageId())) {
+        ctx.Dirty(header);
+      }
+      root_page_id_ = child->GetPageId();
     }
   }
+  ctx.Release(header);
+  ctx.DropRoot();
 }
 
 /*****************************************************************************
