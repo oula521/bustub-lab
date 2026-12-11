@@ -1,0 +1,29 @@
+===== contention_test =====
+Running main() from gmock_main.cc
+[==========] Running 1 test from 1 test suite.
+[----------] Global test environment set-up.
+[----------] 1 test from BPlusTreeTest
+[ RUN      ] BPlusTreeTest.BPlusTreeContentionBenchmark
+Iter: 0
+Iter: 1
+Iter: 2
+Iter: 3
+This test will see how your B+ tree performance differs with and without contention.
+<<< BEGIN
+Normal Access Time: 6553 7288 
+Serialized Access Time: 3889 3681 
+Ratio: 1.8284
+>>> END
+If your above data is an outlier in all submissions (based on statistics and probably some machine-learning), TAs will manually inspect your code to ensure you are implementing lock crabbing correctly.
+[       OK ] BPlusTreeTest.BPlusTreeContentionBenchmark (21413 ms)
+[ DISABLED ] BPlusTreeTest.DISABLED_BPlusTreeContentionBenchmark2
+[----------] 1 test from BPlusTreeTest (21413 ms total)
+
+[----------] Global test environment tear-down
+[==========] 1 test from 1 test suite ran. (21413 ms total)
+[  PASSED  ] 1 test.
+
+  YOU HAVE 1 DISABLED TEST
+
+
+EXIT:0

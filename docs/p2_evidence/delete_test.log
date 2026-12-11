@@ -1,0 +1,18 @@
+===== delete_test =====
+Running main() from gmock_main.cc
+[==========] Running 2 tests from 1 test suite.
+[----------] Global test environment set-up.
+[----------] 2 tests from BPlusTreeTests
+[ RUN      ] BPlusTreeTests.DISABLED_DeleteTest1
+2026-12-11 16:48:17 [mnt/d/数据库实验/project/bustub/src/storage/disk/disk_manager.cpp:117:ReadPage] DEBUG - Read less than a page
+[       OK ] BPlusTreeTests.DISABLED_DeleteTest1 (42 ms)
+[ RUN      ] BPlusTreeTests.DISABLED_DeleteTest2
+2026-12-11 16:48:17 [mnt/d/数据库实验/project/bustub/src/storage/disk/disk_manager.cpp:117:ReadPage] DEBUG - Read less than a page
+[       OK ] BPlusTreeTests.DISABLED_DeleteTest2 (19 ms)
+[----------] 2 tests from BPlusTreeTests (62 ms total)
+
+[----------] Global test environment tear-down
+[==========] 2 tests from 1 test suite ran. (63 ms total)
+[  PASSED  ] 2 tests.
+
+EXIT:0

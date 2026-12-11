@@ -1,0 +1,24 @@
+===== index_iterator_test =====
+Running main() from gmock_main.cc
+[==========] Running 6 tests from 1 test suite.
+[----------] Global test environment set-up.
+[----------] 6 tests from IndexIteratorTest
+[ RUN      ] IndexIteratorTest.EndAndPositionComparisons
+[       OK ] IndexIteratorTest.EndAndPositionComparisons (33 ms)
+[ RUN      ] IndexIteratorTest.ScanWithinAndAcrossLeaves
+[       OK ] IndexIteratorTest.ScanWithinAndAcrossLeaves (15 ms)
+[ RUN      ] IndexIteratorTest.CopyOwnsIndependentPin
+[       OK ] IndexIteratorTest.CopyOwnsIndependentPin (16 ms)
+[ RUN      ] IndexIteratorTest.MoveTransfersPin
+[       OK ] IndexIteratorTest.MoveTransfersPin (17 ms)
+[ RUN      ] IndexIteratorTest.InvalidIndexReleasesPin
+[       OK ] IndexIteratorTest.InvalidIndexReleasesPin (19 ms)
+[ RUN      ] IndexIteratorTest.FailedPageSwitchKeepsCurrentPin
+[       OK ] IndexIteratorTest.FailedPageSwitchKeepsCurrentPin (24 ms)
+[----------] 6 tests from IndexIteratorTest (126 ms total)
+
+[----------] Global test environment tear-down
+[==========] 6 tests from 1 test suite ran. (126 ms total)
+[  PASSED  ] 6 tests.
+
+EXIT:0

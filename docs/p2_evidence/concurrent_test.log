@@ -1,0 +1,27 @@
+===== concurrent_test =====
+Running main() from gmock_main.cc
+[==========] Running 5 tests from 1 test suite.
+[----------] Global test environment set-up.
+[----------] 5 tests from BPlusTreeConcurrentTest
+[ RUN      ] BPlusTreeConcurrentTest.InsertTest1
+2026-12-11 16:48:17 [mnt/d/数据库实验/project/bustub/src/storage/disk/disk_manager.cpp:117:ReadPage] DEBUG - Read less than a page
+[       OK ] BPlusTreeConcurrentTest.InsertTest1 (200 ms)
+[ RUN      ] BPlusTreeConcurrentTest.InsertTest2
+2026-12-11 16:48:17 [mnt/d/数据库实验/project/bustub/src/storage/disk/disk_manager.cpp:117:ReadPage] DEBUG - Read less than a page
+[       OK ] BPlusTreeConcurrentTest.InsertTest2 (44 ms)
+[ RUN      ] BPlusTreeConcurrentTest.DeleteTest1
+2026-12-11 16:48:17 [mnt/d/数据库实验/project/bustub/src/storage/disk/disk_manager.cpp:117:ReadPage] DEBUG - Read less than a page
+[       OK ] BPlusTreeConcurrentTest.DeleteTest1 (22 ms)
+[ RUN      ] BPlusTreeConcurrentTest.DeleteTest2
+2026-12-11 16:48:18 [mnt/d/数据库实验/project/bustub/src/storage/disk/disk_manager.cpp:117:ReadPage] DEBUG - Read less than a page
+[       OK ] BPlusTreeConcurrentTest.DeleteTest2 (21 ms)
+[ RUN      ] BPlusTreeConcurrentTest.MixTest
+2026-12-11 16:48:18 [mnt/d/数据库实验/project/bustub/src/storage/disk/disk_manager.cpp:117:ReadPage] DEBUG - Read less than a page
+[       OK ] BPlusTreeConcurrentTest.MixTest (21 ms)
+[----------] 5 tests from BPlusTreeConcurrentTest (310 ms total)
+
+[----------] Global test environment tear-down
+[==========] 5 tests from 1 test suite ran. (310 ms total)
+[  PASSED  ] 5 tests.
+
+EXIT:0

@@ -1,0 +1,20 @@
+===== remove_concurrent_test =====
+Running main() from gmock_main.cc
+[==========] Running 4 tests from 1 test suite.
+[----------] Global test environment set-up.
+[----------] 4 tests from ConcurrentRemoveTest
+[ RUN      ] ConcurrentRemoveTest.ConcurrentCascadesAndRootRecreation
+[       OK ] ConcurrentRemoveTest.ConcurrentCascadesAndRootRecreation (1396 ms)
+[ RUN      ] ConcurrentRemoveTest.InsertOverlapsRemoveOnDisjointKeys
+[       OK ] ConcurrentRemoveTest.InsertOverlapsRemoveOnDisjointKeys (3500 ms)
+[ RUN      ] ConcurrentRemoveTest.UnaryParentsAndExistingTransactionEntries
+[       OK ] ConcurrentRemoveTest.UnaryParentsAndExistingTransactionEntries (726 ms)
+[ RUN      ] ConcurrentRemoveTest.SmallPoolBorrowMergeAndFetchFailure
+[       OK ] ConcurrentRemoveTest.SmallPoolBorrowMergeAndFetchFailure (35 ms)
+[----------] 4 tests from ConcurrentRemoveTest (5659 ms total)
+
+[----------] Global test environment tear-down
+[==========] 4 tests from 1 test suite ran. (5659 ms total)
+[  PASSED  ] 4 tests.
+
+EXIT:0

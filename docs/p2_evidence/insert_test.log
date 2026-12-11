@@ -1,0 +1,21 @@
+===== insert_test =====
+Running main() from gmock_main.cc
+[==========] Running 3 tests from 1 test suite.
+[----------] Global test environment set-up.
+[----------] 3 tests from BPlusTreeConcurrentTestC1
+[ RUN      ] BPlusTreeConcurrentTestC1.InsertTest1
+2026-12-11 16:46:23 [mnt/d/数据库实验/project/bustub/src/storage/disk/disk_manager.cpp:117:ReadPage] DEBUG - Read less than a page
+[       OK ] BPlusTreeConcurrentTestC1.InsertTest1 (31 ms)
+[ RUN      ] BPlusTreeConcurrentTestC1.InsertTest2
+2026-12-11 16:46:23 [mnt/d/数据库实验/project/bustub/src/storage/disk/disk_manager.cpp:117:ReadPage] DEBUG - Read less than a page
+[       OK ] BPlusTreeConcurrentTestC1.InsertTest2 (16 ms)
+[ RUN      ] BPlusTreeConcurrentTestC1.ScaleTestC1
+2026-12-11 16:46:23 [mnt/d/数据库实验/project/bustub/src/storage/disk/disk_manager.cpp:117:ReadPage] DEBUG - Read less than a page
+[       OK ] BPlusTreeConcurrentTestC1.ScaleTestC1 (113710 ms)
+[----------] 3 tests from BPlusTreeConcurrentTestC1 (113758 ms total)
+
+[----------] Global test environment tear-down
+[==========] 3 tests from 1 test suite ran. (113759 ms total)
+[  PASSED  ] 3 tests.
+
+EXIT:0
